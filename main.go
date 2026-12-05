@@ -780,6 +780,18 @@ func run(args []string, r Runner) int {
 		return 1
 	}
 
+	// Run the version check concurrently with the command so it does not add
+	// latency; print any notice once the command finishes.
+	noticeCh := make(chan string, 1)
+	go func() { noticeCh <- versionCheck(r) }()
+	code := dispatchCommand(config, r, opts)
+	if notice := <-noticeCh; notice != "" {
+		fmt.Fprintln(os.Stderr, notice)
+	}
+	return code
+}
+
+func dispatchCommand(config *Config, r Runner, opts globalOptions) int {
 	switch opts.Command {
 	case "up", "start":
 		return cmdStart(config, r, opts.Profiles, opts.Args)

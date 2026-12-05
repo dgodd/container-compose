@@ -2,8 +2,17 @@ package main
 
 import (
 	"errors"
+	"os"
 	"reflect"
+	"testing"
 )
+
+// TestMain keeps the unit tests offline: the post-command version check would
+// otherwise call the GitHub releases API.
+func TestMain(m *testing.M) {
+	versionCheck = func(Runner) string { return "" }
+	os.Exit(m.Run())
+}
 
 // fakeRunner is a Runner implementation for tests. outputFn/runFn let each
 // test decide how to respond to a given argument list.

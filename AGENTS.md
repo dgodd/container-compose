@@ -14,6 +14,7 @@ container-compose/
 ├── project.go            # Label-based container listing and orphan detection
 ├── resources.go          # Top-level network/volume creation and removal
 ├── auth.go               # Registry login and auth-retry for `run`
+├── versioncheck.go       # Post-command local vs latest apple/container check
 ├── runner.go             # Runner interface over the `container` CLI + preflight
 ├── *_test.go             # Unit tests (fake Runner, pure-function tests)
 ├── docker-compose.yml    # Service definitions (consumed at runtime)
@@ -70,6 +71,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - Top-level `networks`/`volumes` are created on `up`/`start` (`container network|volume create`) when missing and labeled with the project; `down` removes labeled project networks, and `down -v` removes labeled volumes. External/named resources are not removed.
 - Registry auth failures during `run` trigger a one-time login + retry (`auth.go`); `login` logs in to each image's registry up front. `RunCaptureStderr` exists on `Runner` to support this.
 - The runtime has no `--hostname`, `--privileged`, or `--add-host`; those fields are parsed, warned about, and ignored.
+- After runtime commands, `versioncheck.go` compares `container --version` with the latest apple/container release (24h cache, `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK` opt-out). The `versionCheck` hook is stubbed in `TestMain` so tests stay offline.
 
 ## Commands
 

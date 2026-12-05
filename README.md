@@ -156,6 +156,10 @@ Service containers are **persistent**: they are not created with `--rm`, so `sto
 
 Set `CONTAINER_COMPOSE_DNS_DOMAIN` to pass `--dns-domain <domain>` to the runtime; no DNS domain is configured by default.
 
+## Version check
+
+After any runtime command (not `config`), the tool compares the local `container --version` with the latest [apple/container release](https://github.com/apple/container/releases). If they differ, it prints a notice with a link at the end of the command. The latest release is cached for 24 hours in the user cache directory. Set `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK=1` to disable the check.
+
 ## Development
 
 ```sh
