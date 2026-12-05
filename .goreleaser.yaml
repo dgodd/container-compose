@@ -1,0 +1,44 @@
+version: 2
+
+project_name: container-compose
+
+builds:
+  - id: container-compose
+    main: .
+    binary: container-compose
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.Version={{ .Version }}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+
+release:
+  github:
+    owner: dgodd
+    name: container-compose
+
+# To publish a Homebrew formula, create a tap repository (e.g.
+# dgodd/homebrew-tap) and uncomment the following:
+#
+# brews:
+#   - repository:
+#       owner: dgodd
+#       name: homebrew-tap
+#       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+#     homepage: https://github.com/dgodd/container-compose
+#     description: Docker Compose alternative for Apple's container runtime
+#     license: MIT

@@ -1,3 +1,4 @@
 /docker-compose.yml
 /tmp/
+/dist/
 /container-compose
