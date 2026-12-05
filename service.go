@@ -82,6 +82,9 @@ func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
 	if s.Platform != "" {
 		args = append(args, "--platform", s.Platform)
 	}
+	if domain := os.Getenv("CONTAINER_COMPOSE_DNS_DOMAIN"); domain != "" {
+		args = append(args, "--dns-domain", domain)
+	}
 	if s.Workdir != "" {
 		args = append(args, "--workdir", s.Workdir)
 	}

@@ -141,6 +141,8 @@ container delete <name>
 
 Service containers are **persistent**: they are not created with `--rm`, so `stop`/`start` work as expected. Use `down` or `rm` to remove them. One-off `run` containers use `--rm`.
 
+Set `CONTAINER_COMPOSE_DNS_DOMAIN` to pass `--dns-domain <domain>` to the runtime; no DNS domain is configured by default.
+
 ## Development
 
 ```sh

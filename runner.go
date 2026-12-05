@@ -83,14 +83,15 @@ func notFoundName(stderr string) string {
 	return ""
 }
 
-// ensureRuntime verifies that the container binary exists and that the system
-// services are running, returning an actionable error when they are not.
+// ensureRuntime verifies that the container system is reachable through the
+// runner, returning an actionable error when the binary is missing or the
+// system services are not running.
 func ensureRuntime(r Runner) error {
-	if _, err := exec.LookPath("container"); err != nil {
-		return fmt.Errorf("the `container` binary was not found on $PATH; install Apple's container runtime first: %w", err)
-	}
 	out, err := r.Output("system", "status", "--format", "json")
 	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("the `container` binary was not found on $PATH; install Apple's container runtime first: %w", err)
+		}
 		return fmt.Errorf("unable to query the container system (try `container system start`): %w", err)
 	}
 	var status struct {
