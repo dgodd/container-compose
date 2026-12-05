@@ -20,6 +20,22 @@ type Config struct {
 	ProjectDir string `yaml:"-"`
 	// Services is keyed by the raw service name from the compose file.
 	Services map[string]*Service `yaml:"services"`
+	// Networks and Volumes are top-level declarations, keyed by their compose
+	// name.
+	Networks map[string]NetworkConfig `yaml:"networks"`
+	Volumes  map[string]VolumeConfig  `yaml:"volumes"`
+}
+
+// NetworkConfig is a top-level network declaration.
+type NetworkConfig struct {
+	Name     string `yaml:"name"`
+	External bool   `yaml:"external"`
+}
+
+// VolumeConfig is a top-level volume declaration.
+type VolumeConfig struct {
+	Name     string `yaml:"name"`
+	External bool   `yaml:"external"`
 }
 
 // Service is a single compose service.
@@ -137,8 +153,64 @@ func getConfig(path string, explicitProject string) (*Config, error) {
 		} else {
 			service.Name = config.Name + "-" + key
 		}
+		for i, network := range service.Networks {
+			service.Networks[i] = config.NetworkName(network)
+		}
+		for i, volume := range service.Volumes {
+			service.Volumes[i] = config.resolveVolumeSpec(volume)
+		}
 	}
 	return &config, nil
+}
+
+// NetworkName resolves a service's network reference to the runtime network
+// name. Undeclared references are passed through unchanged.
+func (c *Config) NetworkName(key string) string {
+	cfg, ok := c.Networks[key]
+	if !ok {
+		return key
+	}
+	if cfg.Name != "" {
+		return cfg.Name
+	}
+	if cfg.External {
+		return key
+	}
+	return c.Name + "_" + key
+}
+
+// VolumeName resolves a top-level volume name to the runtime volume name.
+// Undeclared references are passed through unchanged.
+func (c *Config) VolumeName(key string) string {
+	cfg, ok := c.Volumes[key]
+	if !ok {
+		return key
+	}
+	if cfg.Name != "" {
+		return cfg.Name
+	}
+	if cfg.External {
+		return key
+	}
+	return c.Name + "_" + key
+}
+
+// resolveVolumeSpec rewrites the source of a named volume to its resolved
+// runtime name. Bind mounts and undeclared volumes are left alone.
+func (c *Config) resolveVolumeSpec(spec string) string {
+	parts := strings.Split(spec, ":")
+	if len(parts) < 2 {
+		return spec
+	}
+	source := parts[0]
+	if isBindSource(source) {
+		return spec
+	}
+	if _, ok := c.Volumes[source]; !ok {
+		return spec
+	}
+	parts[0] = c.VolumeName(source)
+	return strings.Join(parts, ":")
 }
 
 // loadYAMLToMap reads a YAML file, expands ${VAR} references, and decodes it
@@ -633,10 +705,17 @@ func (c *Config) PrintableYAML() ([]byte, error) {
 		entry["container_name"] = svc.Name
 		services[key] = stripEmpty(entry)
 	}
-	return yaml.Marshal(map[string]interface{}{
+	out := map[string]interface{}{
 		"name":     c.Name,
 		"services": services,
-	})
+	}
+	if len(c.Networks) > 0 {
+		out["networks"] = c.Networks
+	}
+	if len(c.Volumes) > 0 {
+		out["volumes"] = c.Volumes
+	}
+	return yaml.Marshal(out)
 }
 
 // stripEmpty removes empty scalars, slices, and maps so printed config stays

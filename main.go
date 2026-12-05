@@ -179,6 +179,14 @@ func cmdStart(config *Config, r Runner, profiles []string, args []string) int {
 	}
 
 	failed := false
+	if err := config.EnsureNetworks(r); err != nil {
+		log.Println("ERROR:", err)
+		failed = true
+	}
+	if err := config.EnsureVolumes(r); err != nil {
+		log.Println("ERROR:", err)
+		failed = true
+	}
 	for _, service := range services {
 		inspectData, err := service.Inspect(r)
 		switch {
@@ -384,6 +392,7 @@ func cmdStop(config *Config, r Runner, names []string) int {
 type downOptions struct {
 	names         []string
 	removeOrphans bool
+	volumes       bool
 }
 
 func parseDownArgs(args []string) (downOptions, error) {
@@ -392,6 +401,8 @@ func parseDownArgs(args []string) (downOptions, error) {
 		switch arg {
 		case "--remove-orphans":
 			opts.removeOrphans = true
+		case "-v", "--volumes":
+			opts.volumes = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return opts, fmt.Errorf("unknown option: %s", arg)
@@ -442,6 +453,18 @@ func cmdDown(config *Config, r Runner, args []string) int {
 			downErrors = append(downErrors, err.Error())
 		}
 	}
+	// Project-wide down also removes networks (and, with -v, volumes) that
+	// this tool created for the project.
+	if len(opts.names) == 0 {
+		if err := config.RemoveNetworks(r); err != nil {
+			downErrors = append(downErrors, err.Error())
+		}
+		if opts.volumes {
+			if err := config.RemoveVolumes(r); err != nil {
+				downErrors = append(downErrors, err.Error())
+			}
+		}
+	}
 	if len(downErrors) > 0 {
 		log.Println("--- Errors ---")
 		for _, errMsg := range downErrors {
@@ -456,6 +479,14 @@ func cmdRestart(config *Config, r Runner, names []string) int {
 	services, err := selectionWithNames(config, names, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := config.EnsureNetworks(r); err != nil {
+		log.Println("ERROR:", err)
+		return 1
+	}
+	if err := config.EnsureVolumes(r); err != nil {
+		log.Println("ERROR:", err)
 		return 1
 	}
 	failed := false
@@ -639,6 +670,14 @@ func cmdRun(config *Config, r Runner, args []string) int {
 		fmt.Fprintf(os.Stderr, "Unknown service: %s\n", args[0])
 		return 1
 	}
+	if err := config.EnsureNetworks(r); err != nil {
+		log.Println("ERROR:", err)
+		return 1
+	}
+	if err := config.EnsureVolumes(r); err != nil {
+		log.Println("ERROR:", err)
+		return 1
+	}
 	if err := service.EnsureImage(r); err != nil {
 		log.Println("ERROR:", err)
 		return 1
@@ -682,7 +721,7 @@ Commands:
   start [services...]  Start services, creating containers if needed
   stop [services...]   Stop services
   restart [services...] Restart services (creating them if needed)
-  down [--remove-orphans] [services...]  Stop and remove service containers
+  down [--remove-orphans] [-v] [services...]  Stop and remove service containers
   rm [-f] [services...] Remove stopped service containers
   status, ps, ls [-a]  Show service status as a table (-a includes orphans)
   logs [services...]   Print or stream logs (-f to follow, -n N for tail)
@@ -697,6 +736,7 @@ Commands:
 'up'/'start' recreate containers whose configuration changed; pass
 '--force-recreate' or '--no-recreate' to control this. Use '--remove-orphans'
 to remove containers for services no longer defined in the compose file.
+'down' also removes project networks; pass '-v' to remove project volumes.
 
 Run 'container-compose <command> --help' for more information on a command.
 ` + "\n")

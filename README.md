@@ -56,7 +56,7 @@ Options may also use the `--flag=value` form.
 | `start [services...]` | Same as `up`. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
 | `stop [services...]` | Stop services (dependents first). With no names, stops **all** services regardless of active profiles. |
 | `restart [services...]` | Stop and start services, creating missing containers. |
-| `down [services...]` | Stop and remove service containers. `--remove-orphans` also removes containers for services no longer defined. |
+| `down [services...]` | Stop and remove service containers. `--remove-orphans` also removes containers for services no longer defined; `-v`/`--volumes` also removes project volumes. |
 | `rm [-f] [services...]` | Remove stopped containers. `--force` stops running containers first. |
 | `status`, `ps`, `ls` | Print a `NAME/SERVICE/STATUS/IMAGE` table. `-a`/`--all` also shows project containers for services no longer in the file. Exits non-zero if any selected service is not running. |
 | `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n N` tails. Following multiple services runs concurrently. |
@@ -102,8 +102,10 @@ Containers are labeled with a hash of their resolved configuration. On `up`/`sta
 | `services.<name>.stop_grace_period` | Passed to `stop --time` (duration or seconds). |
 | `services.<name>.deploy.resources.limits.memory` | Passed as `--memory`. |
 | `services.<name>.deploy.resources.limits.cpus` | Passed as `--cpus`. |
-| `container_name` | Used verbatim as the container name. |
+| container_name | Used verbatim as the container name. |
 | top-level `name` | Used as the project name when `-p`/`COMPOSE_PROJECT_NAME` are absent. |
+| top-level `networks` | Created on `up`/`start` unless `external: true`. Service references resolve to `<project>_<name>`, or the explicit `name` if set. |
+| top-level `volumes` | Created on `up`/`start` unless `external: true`. Named volume sources resolve to `<project>_<name>`, or the explicit `name` if set. |
 
 ### Parsed but not supported
 
@@ -129,6 +131,10 @@ The result is lowercased and sanitized to valid container-name characters.
 ## Project tracking and orphans
 
 Every container is labeled with `com.dgodd.container-compose.project` and `.service`. `ps -a` lists all containers for the project, including **orphans** (containers whose service has been removed from the compose file). Pass `--remove-orphans` to `up`/`start` or `down` to stop and delete them.
+
+## Networks and volumes
+
+Top-level `networks` and `volumes` are created on `up`/`start` (unless `external: true`) and labeled with the project. Runtime names are `<project>_<name>` unless a `name` is set, and service references (including named volume sources) are resolved accordingly. `down` removes project networks it created; `down -v` additionally removes project volumes. Resources that are declared `external` or given an explicit `name` are not removed.
 
 ## Override files
 

@@ -276,6 +276,10 @@ func TestParseDownArgs(t *testing.T) {
 	if !opts.removeOrphans || len(opts.names) != 1 || opts.names[0] != "web" {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
+	opts, err = parseDownArgs([]string{"-v", "--remove-orphans"})
+	if err != nil || !opts.volumes || !opts.removeOrphans {
+		t.Fatalf("expected -v to be parsed: %+v err=%v", opts, err)
+	}
 	if _, err := parseDownArgs([]string{"--bogus"}); err == nil {
 		t.Fatal("expected an error for an unknown option")
 	}
@@ -364,5 +368,44 @@ func TestStartRemovesOrphans(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected the orphan to be deleted, got %v", r.runCalls)
+	}
+}
+
+func TestDownRemovesManagedResources(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	config, err := getConfig(path, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	networkName := config.Name + "_backend"
+	volumeName := config.Name + "_dbdata"
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "system":
+			return []byte(`{"status":"running"}`), nil
+		case "inspect":
+			return nil, ErrContainerNotFound
+		case "network":
+			return []byte(`[{"id":"` + networkName + `","configuration":{"name":"` + networkName + `","labels":{"com.dgodd.container-compose.project":"` + config.Name + `"}}}]`), nil
+		case "volume":
+			return []byte(`[{"id":"` + volumeName + `","configuration":{"name":"` + volumeName + `","labels":{"com.dgodd.container-compose.project":"` + config.Name + `"}}}]`), nil
+		}
+		return []byte(`[]`), nil
+	}}
+
+	if code := run([]string{"-f", path, "down", "-v"}, r); code != 0 {
+		t.Fatalf("down exit = %d, want 0", code)
+	}
+	foundNetwork, foundVolume := false, false
+	for _, call := range r.runCalls {
+		if reflect.DeepEqual(call, []string{"network", "delete", networkName}) {
+			foundNetwork = true
+		}
+		if reflect.DeepEqual(call, []string{"volume", "delete", volumeName}) {
+			foundVolume = true
+		}
+	}
+	if !foundNetwork || !foundVolume {
+		t.Fatalf("expected network and volume deletion, got %v", r.runCalls)
 	}
 }

@@ -403,3 +403,57 @@ func TestPrintableYAML(t *testing.T) {
 		t.Errorf("output contains empty fields:\n%s", text)
 	}
 }
+
+func TestGetConfigResolvesNetworksAndVolumes(t *testing.T) {
+	t.Setenv("COMPOSE_PROJECT_NAME", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	body := `services:
+  web:
+    image: nginx:1
+    networks: [backend, externalnet]
+    volumes:
+      - dbdata:/data
+      - ./local:/local
+networks:
+  backend:
+    name: custom-net
+  externalnet:
+    external: true
+volumes:
+  dbdata: {}
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := getConfig(path, "proj")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	web := config.Services["web"]
+	wantNetworks := StringOrStringList{"custom-net", "externalnet"}
+	if !reflect.DeepEqual(web.Networks, wantNetworks) {
+		t.Fatalf("networks = %v, want %v", web.Networks, wantNetworks)
+	}
+	wantVolumes := []string{"proj_dbdata:/data", "./local:/local"}
+	if !reflect.DeepEqual(web.Volumes, wantVolumes) {
+		t.Fatalf("volumes = %v, want %v", web.Volumes, wantVolumes)
+	}
+
+	if got := config.NetworkName("backend"); got != "custom-net" {
+		t.Errorf("NetworkName(backend) = %q, want custom-net", got)
+	}
+	if got := config.NetworkName("externalnet"); got != "externalnet" {
+		t.Errorf("NetworkName(externalnet) = %q, want externalnet", got)
+	}
+	if got := config.NetworkName("undeclared"); got != "undeclared" {
+		t.Errorf("NetworkName(undeclared) = %q, want undeclared", got)
+	}
+	if got := config.VolumeName("dbdata"); got != "proj_dbdata" {
+		t.Errorf("VolumeName(dbdata) = %q, want proj_dbdata", got)
+	}
+	if got := config.VolumeName("undeclared"); got != "undeclared" {
+		t.Errorf("VolumeName(undeclared) = %q, want undeclared", got)
+	}
+}

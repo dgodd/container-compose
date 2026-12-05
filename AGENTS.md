@@ -12,6 +12,7 @@ container-compose/
 ├── config.go             # Compose model, interpolation, .env, overrides, ordering
 ├── service.go            # Runtime methods: inspect/run/stop/restart/exec/pull/logs
 ├── project.go            # Label-based container listing and orphan detection
+├── resources.go          # Top-level network/volume creation and removal
 ├── auth.go               # Registry login and auth-retry for `run`
 ├── runner.go             # Runner interface over the `container` CLI + preflight
 ├── *_test.go             # Unit tests (fake Runner, pure-function tests)
@@ -41,6 +42,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 3. Find and deep-merge an override file (`<stem>.override<ext>`, both `.yml`/`.yaml` and `docker-compose`/`compose` stems). Maps merge, slices replace, scalars overwrite.
 4. Decode into `Config`/`Service`, then resolve project name, `Service.Key` (raw name), `Service.Name` (container name).
 5. `sortedServices` topologically sorts on **raw service keys** (dependencies first), appending cycles at the end.
+6. Service `networks` references and named volume sources are resolved to project-scoped runtime names (`<project>_<name>`, or `name:` if set); external resources are left as-is.
 
 ## `container inspect` JSON format
 
@@ -65,6 +67,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - Volumes are translated to `--mount type=bind|volume,...`; `:ro` becomes `readonly`.
 - `stop_grace_period` maps to `stop --time <seconds>`.
 - `pull_policy` (`always`/`never`/`missing`) is enforced by `EnsureImage` before `container run`.
+- Top-level `networks`/`volumes` are created on `up`/`start` (`container network|volume create`) when missing and labeled with the project; `down` removes labeled project networks, and `down -v` removes labeled volumes. External/named resources are not removed.
 - Registry auth failures during `run` trigger a one-time login + retry (`auth.go`); `login` logs in to each image's registry up front. `RunCaptureStderr` exists on `Runner` to support this.
 - The runtime has no `--hostname`, `--privileged`, or `--add-host`; those fields are parsed, warned about, and ignored.
 
@@ -73,7 +76,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **`start` / `up`** — For each selected service: if running and unchanged, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Containers whose config-hash label differs are stopped, removed, and recreated (`--force-recreate`/`--no-recreate` override this).
 - **`stop`** — `container stop` in reverse dependency order. Defaults to all services (ignores profiles) unless names are given.
 - **`restart`** — Stop if running, then start existing or create missing.
-- **`down`** — Stop (if running) then `container delete`, reverse dependency order. `--remove-orphans` also deletes project containers for services no longer defined.
+- **`down`** — Stop (if running) then `container delete`, reverse dependency order. `--remove-orphans` also deletes project containers for services no longer defined. Project-wide `down` removes labeled project networks; `-v` also removes labeled volumes.
 - **`rm [-f]`** — Delete stopped containers; `--force` stops them first.
 - **`status` / `ps` / `ls`** — Print a table from `container inspect`; `-a` adds project containers (including orphans) from `container list`. Exits non-zero if any selected service is not running.
 - **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n N` tails.
@@ -93,6 +96,6 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 ## Unfinished / TODO
 
 - `restart` policies and `hostname`/`privileged`/`extra_hosts` are not supported by the runtime (warned and ignored).
-- Top-level `networks`/`volumes` are not created or managed; service `networks` are passed through as `--network`.
+- External or explicitly named networks/volumes are not created or removed; only resources carrying the project label are managed.
 - Health checks are not implemented; `depends_on` long-form conditions are treated as `service_started`.
 - Long-form `ports`/`volumes` syntax is not parsed.
