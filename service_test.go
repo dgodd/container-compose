@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -129,7 +130,7 @@ func TestRunArgs(t *testing.T) {
 	}
 	service.Deploy.Resources.Limits.Memory = "2G"
 
-	args, err := service.RunArgs(true, []string{"extra"})
+	args, err := service.RunArgs(RunOptions{Detach: true, Extra: []string{"extra"}})
 	if err != nil {
 		t.Fatalf("RunArgs: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestRunArgs(t *testing.T) {
 
 func TestRunArgsDetachFlag(t *testing.T) {
 	service := &Service{Name: "proj-web", Image: "nginx:1"}
-	args, err := service.RunArgs(false, nil)
+	args, err := service.RunArgs(RunOptions{Detach: false})
 	if err != nil {
 		t.Fatalf("RunArgs: %v", err)
 	}
@@ -219,7 +220,7 @@ func TestRunArgsExtraFields(t *testing.T) {
 	}
 	service.Deploy.Resources.Limits.Cpus = "0.5"
 
-	args, err := service.RunArgs(true, nil)
+	args, err := service.RunArgs(RunOptions{Detach: true})
 	if err != nil {
 		t.Fatalf("RunArgs: %v", err)
 	}
@@ -262,5 +263,98 @@ func TestStopGracePeriod(t *testing.T) {
 		if len(r.runCalls) != 1 || !reflect.DeepEqual(r.runCalls[0], tc.want) {
 			t.Errorf("period %q: got %v, want %v", tc.period, r.runCalls, tc.want)
 		}
+	}
+}
+
+func TestEnsureImage(t *testing.T) {
+	service := &Service{Key: "web", Image: "nginx:1"}
+
+	// Default (missing) pulls when the image is absent.
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		return nil, errors.New("missing")
+	}}
+	if err := service.EnsureImage(r); err != nil {
+		t.Fatalf("EnsureImage: %v", err)
+	}
+	if want := [][]string{{"image", "pull", "nginx:1"}}; !reflect.DeepEqual(r.runCalls, want) {
+		t.Fatalf("got %v, want %v", r.runCalls, want)
+	}
+
+	// Available image is not pulled.
+	r = &fakeRunner{outputFn: func(args []string) ([]byte, error) { return []byte("[]"), nil }}
+	if err := service.EnsureImage(r); err != nil {
+		t.Fatalf("EnsureImage: %v", err)
+	}
+	if len(r.runCalls) != 0 {
+		t.Fatalf("expected no pull, got %v", r.runCalls)
+	}
+
+	// always pulls even when present.
+	service.PullPolicy = "always"
+	r = &fakeRunner{outputFn: func(args []string) ([]byte, error) { return []byte("[]"), nil }}
+	if err := service.EnsureImage(r); err != nil {
+		t.Fatalf("EnsureImage: %v", err)
+	}
+	if len(r.runCalls) != 1 {
+		t.Fatalf("expected a pull, got %v", r.runCalls)
+	}
+
+	// never fails when the image is absent.
+	service.PullPolicy = "never"
+	r = &fakeRunner{outputFn: func(args []string) ([]byte, error) { return nil, errors.New("missing") }}
+	if err := service.EnsureImage(r); err == nil {
+		t.Fatal("expected an error when pull_policy is never and the image is missing")
+	}
+}
+
+func TestExec(t *testing.T) {
+	service := &Service{Name: "proj-db"}
+	r := &fakeRunner{}
+	if err := service.Exec(r, []string{"sh", "-c", "echo hi"}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !hasSubsequence(r.runCalls[0], []string{"proj-db", "sh", "-c", "echo hi"}) {
+		t.Fatalf("unexpected exec args: %v", r.runCalls[0])
+	}
+}
+
+func TestRestartService(t *testing.T) {
+	service := &Service{Key: "web", Name: "proj-web", Image: "nginx:1"}
+
+	// Missing container is created.
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		if args[0] == "inspect" {
+			return nil, ErrContainerNotFound
+		}
+		return []byte("[]"), nil
+	}}
+	if err := service.RestartService(r); err != nil {
+		t.Fatalf("RestartService: %v", err)
+	}
+	if len(r.runCalls) != 1 || r.runCalls[0][0] != "run" {
+		t.Fatalf("expected a run call, got %v", r.runCalls)
+	}
+
+	// Running container is stopped then started.
+	r = &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		return []byte(`[{"status":"running"}]`), nil
+	}}
+	if err := service.RestartService(r); err != nil {
+		t.Fatalf("RestartService: %v", err)
+	}
+	want := [][]string{{"stop", "proj-web"}, {"start", "proj-web"}}
+	if !reflect.DeepEqual(r.runCalls, want) {
+		t.Fatalf("got %v, want %v", r.runCalls, want)
+	}
+}
+
+func TestRemove(t *testing.T) {
+	r := &fakeRunner{}
+	service := &Service{Name: "proj-web"}
+	if err := service.Remove(r); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if want := [][]string{{"delete", "proj-web"}}; !reflect.DeepEqual(r.runCalls, want) {
+		t.Fatalf("got %v, want %v", r.runCalls, want)
 	}
 }

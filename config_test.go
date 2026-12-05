@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -376,5 +377,29 @@ func TestSanitizeProjectName(t *testing.T) {
 		if got := sanitizeProjectName(input); got != want {
 			t.Errorf("sanitizeProjectName(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestPrintableYAML(t *testing.T) {
+	config := &Config{Name: "proj", Services: map[string]*Service{
+		"web": {
+			Key:         "web",
+			Name:        "custom-web",
+			Image:       "nginx:1",
+			Environment: Environment{"A=1"},
+		},
+	}}
+	out, err := config.PrintableYAML()
+	if err != nil {
+		t.Fatalf("PrintableYAML: %v", err)
+	}
+	text := string(out)
+	for _, want := range []string{"name: proj", "container_name: custom-web", "image: nginx:1", "A=1"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "deploy:") || strings.Contains(text, "restart:") {
+		t.Errorf("output contains empty fields:\n%s", text)
 	}
 }

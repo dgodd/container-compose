@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 )
 
 // Version is set at build time via ldflags (e.g. -ldflags="-X main.Version=1.0.0").
@@ -82,25 +83,60 @@ func parseArgs(args []string) (globalOptions, error) {
 	return opts, nil
 }
 
-// selectedServices returns the services named on the command line, or every
-// service enabled by the active profiles when no names are given.
-func selectedServices(config *Config, names, activeProfiles []string) ([]*Service, error) {
+// selectedServices returns services in dependency order. With no explicit
+// names it filters by the active profiles; with names it optionally pulls in
+// their transitive dependencies.
+func selectedServices(config *Config, names, activeProfiles []string, withDependencies bool) ([]*Service, error) {
 	if len(names) == 0 {
 		return servicesByProfile(config, activeProfiles), nil
 	}
-	var services []*Service
-	for _, name := range names {
-		svc, ok := config.Services[name]
-		if !ok {
-			return nil, fmt.Errorf("unknown service: %s", name)
+
+	wanted := map[string]bool{}
+	var add func(key string) error
+	add = func(key string) error {
+		if wanted[key] {
+			return nil
 		}
-		services = append(services, svc)
+		service, ok := config.Services[key]
+		if !ok {
+			return fmt.Errorf("unknown service: %s", key)
+		}
+		wanted[key] = true
+		if withDependencies {
+			for _, dep := range service.DependsOn {
+				if _, ok := config.Services[dep]; ok {
+					if err := add(dep); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	for _, name := range names {
+		if err := add(name); err != nil {
+			return nil, err
+		}
+	}
+
+	var services []*Service
+	for _, service := range sortedServices(config) {
+		if wanted[service.Key] {
+			services = append(services, service)
+		}
 	}
 	return services, nil
 }
 
+func selectionWithNames(config *Config, names []string, withDependencies bool) ([]*Service, error) {
+	if len(names) == 0 {
+		return sortedServices(config), nil
+	}
+	return selectedServices(config, names, nil, withDependencies)
+}
+
 func cmdStart(config *Config, r Runner, profiles, names []string) int {
-	services, err := selectedServices(config, names, profiles)
+	services, err := selectedServices(config, names, profiles, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -129,7 +165,12 @@ func cmdStart(config *Config, r Runner, profiles, names []string) int {
 			}
 		case errors.Is(err, ErrContainerNotFound):
 			log.Printf("Starting service %s\n", service.Name)
-			if err := service.Start(r, true, nil); err != nil {
+			if err := service.EnsureImage(r); err != nil {
+				log.Println("ERROR:", err)
+				failed = true
+				continue
+			}
+			if err := service.Start(r, RunOptions{Detach: true}); err != nil {
 				log.Println("ERROR:", err)
 				failed = true
 			}
@@ -179,13 +220,14 @@ func cmdStatus(config *Config, r Runner, profiles []string) int {
 	return 0
 }
 
-func cmdStop(config *Config, r Runner, profiles, names []string) int {
-	services, err := selectedServices(config, names, profiles)
+func cmdStop(config *Config, r Runner, names []string) int {
+	services, err := selectionWithNames(config, names, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	var stopErrors []string
+	// Stop dependents before their dependencies.
 	for i := len(services) - 1; i >= 0; i-- {
 		service := services[i]
 		log.Printf("Stopping service %s\n", service.Name)
@@ -203,12 +245,184 @@ func cmdStop(config *Config, r Runner, profiles, names []string) int {
 	return 0
 }
 
-func cmdLogs(config *Config, r Runner, profiles, names []string, follow bool, tail int) int {
-	services, err := selectedServices(config, names, profiles)
+func cmdDown(config *Config, r Runner, names []string) int {
+	services, err := selectionWithNames(config, names, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	var downErrors []string
+	for i := len(services) - 1; i >= 0; i-- {
+		service := services[i]
+		inspectData, err := service.Inspect(r)
+		if errors.Is(err, ErrContainerNotFound) {
+			log.Printf("Service %s is not created\n", service.Name)
+			continue
+		}
+		if err != nil {
+			downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+			continue
+		}
+		if inspectData.Status == "running" {
+			log.Printf("Stopping service %s\n", service.Name)
+			if err := service.Stop(r); err != nil {
+				downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+				continue
+			}
+		}
+		log.Printf("Removing service %s\n", service.Name)
+		if err := service.Remove(r); err != nil {
+			downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+		}
+	}
+	if len(downErrors) > 0 {
+		log.Println("--- Errors ---")
+		for _, errMsg := range downErrors {
+			log.Println(errMsg)
+		}
+		return 1
+	}
+	return 0
+}
+
+func cmdRestart(config *Config, r Runner, names []string) int {
+	services, err := selectionWithNames(config, names, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	failed := false
+	for _, service := range services {
+		log.Printf("Restarting service %s\n", service.Name)
+		if err := service.RestartService(r); err != nil {
+			log.Println("ERROR:", err)
+			failed = true
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+func cmdRm(config *Config, r Runner, args []string) int {
+	force := false
+	var names []string
+	for _, arg := range args {
+		switch arg {
+		case "-f", "--force":
+			force = true
+		default:
+			names = append(names, arg)
+		}
+	}
+	services, err := selectionWithNames(config, names, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	var rmErrors []string
+	for _, service := range services {
+		inspectData, err := service.Inspect(r)
+		if errors.Is(err, ErrContainerNotFound) {
+			continue
+		}
+		if err != nil {
+			rmErrors = append(rmErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+			continue
+		}
+		if inspectData.Status == "running" {
+			if !force {
+				rmErrors = append(rmErrors, fmt.Sprintf("Service %s is running; stop it first or use --force", service.Name))
+				continue
+			}
+			if err := service.Stop(r); err != nil {
+				rmErrors = append(rmErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+				continue
+			}
+		}
+		log.Printf("Removing service %s\n", service.Name)
+		if err := service.Remove(r); err != nil {
+			rmErrors = append(rmErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+		}
+	}
+	if len(rmErrors) > 0 {
+		log.Println("--- Errors ---")
+		for _, errMsg := range rmErrors {
+			log.Println(errMsg)
+		}
+		return 1
+	}
+	return 0
+}
+
+func cmdPull(config *Config, r Runner, profiles, names []string) int {
+	services, err := selectedServices(config, names, profiles, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	failed := false
+	for _, service := range services {
+		log.Printf("Pulling image for service %s (%s)\n", service.Name, service.Image)
+		if err := service.Pull(r); err != nil {
+			log.Println("ERROR:", err)
+			failed = true
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+func cmdExec(config *Config, r Runner, args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "Usage: container-compose exec <service> <command> [args]")
+		return 1
+	}
+	service, ok := config.Services[args[0]]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Unknown service: %s\n", args[0])
+		return 1
+	}
+	if err := service.Exec(r, args[1:]); err != nil {
+		log.Println("ERROR:", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdLogs(config *Config, r Runner, profiles, names []string, follow bool, tail int) int {
+	services, err := selectedServices(config, names, profiles, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if follow && len(services) > 1 {
+		// Stream every service concurrently so -f is not blocked on the first.
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		failed := false
+		for _, service := range services {
+			wg.Add(1)
+			go func(s *Service) {
+				defer wg.Done()
+				if err := s.Logs(r, true, tail); err != nil {
+					mu.Lock()
+					failed = true
+					log.Println("ERROR:", err)
+					mu.Unlock()
+				}
+			}(service)
+		}
+		wg.Wait()
+		if failed {
+			return 1
+		}
+		return 0
+	}
+
 	failed := false
 	for _, service := range services {
 		if err := service.Logs(r, follow, tail); err != nil {
@@ -232,15 +446,29 @@ func cmdRun(config *Config, r Runner, args []string) int {
 		fmt.Fprintf(os.Stderr, "Unknown service: %s\n", args[0])
 		return 1
 	}
+	if err := service.EnsureImage(r); err != nil {
+		log.Println("ERROR:", err)
+		return 1
+	}
 	// Use a distinct, one-off container name so an attached `run` does not
 	// clobber the service's long-lived container.
 	oneOff := *service
 	oneOff.Name = fmt.Sprintf("%s-run-%d", service.Name, os.Getpid())
 	log.Printf("Running service %s\n", service.Name)
-	if err := oneOff.Start(r, false, args[1:]); err != nil {
+	if err := oneOff.Start(r, RunOptions{Detach: false, OneOff: true, Extra: args[1:]}); err != nil {
 		log.Println("ERROR:", err)
 		return 1
 	}
+	return 0
+}
+
+func cmdConfig(config *Config) int {
+	data, err := config.PrintableYAML()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Print(string(data))
 	return 0
 }
 
@@ -250,19 +478,28 @@ func printUsage() {
 A lightweight Docker Compose alternative for Apple's container runtime.
 
 Options:
-  -f, --file <file>        Path to docker-compose.yml (default: docker-compose.yml)
-  -p, --project-name <name>  Project name (default: compose file dir)
-  --profile <name>         Activate a profile (can be specified multiple times)
-  -h, --help               Show this help message and exit
-  -v, --version            Show version information and exit
+  -f, --file <file>         Path to docker-compose.yml (default: docker-compose.yml)
+  -p, --project-name <name> Project name (default: compose file dir)
+  --profile <name>          Activate a profile (can be specified multiple times)
+  -h, --help                Show this help message and exit
+  -v, --version             Show version information and exit
 
 Commands:
-  start [services...]  Start services (creates containers if needed).
-                       Defaults to all services, filtered by active profiles.
-  stop [services...]  Stop services
-  status, ps, ls      Show status of all services
-  logs [options]      Print or stream logs from services
-  run <service>       Run a single service command (attached)
+  up [services...]     Create and start services (alias for start)
+  start [services...]  Start services, creating containers if needed
+  stop [services...]   Stop services
+  restart [services...] Restart services (creating them if needed)
+  down [services...]   Stop and remove service containers
+  rm [-f] [services...] Remove stopped service containers
+  status, ps, ls       Show the status of all services
+  logs [services...]   Print or stream logs (-f to follow, -n N for tail)
+  exec <service> <cmd> Run a command in a running service container
+  run <service> [cmd]  Run a one-off command for a service (attached)
+  pull [services...]   Pull service images
+  config               Print the resolved configuration and exit
+
+'start' and 'restart' include the dependencies of explicitly named services.
+'stop', 'down', and 'rm' operate on all services unless names are given.
 
 Run 'container-compose <command> --help' for more information on a command.
 ` + "\n")
@@ -295,18 +532,32 @@ func run(args []string, r Runner) int {
 	for _, warning := range config.Warnings() {
 		log.Println("WARNING:", warning)
 	}
+
+	// `config` is the only command that does not need the runtime.
+	if opts.Command == "config" {
+		return cmdConfig(config)
+	}
+
 	if err := ensureRuntime(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
 	switch opts.Command {
-	case "start":
+	case "up", "start":
 		return cmdStart(config, r, opts.Profiles, opts.Args)
+	case "stop":
+		return cmdStop(config, r, opts.Args)
+	case "down":
+		return cmdDown(config, r, opts.Args)
+	case "restart":
+		return cmdRestart(config, r, opts.Args)
+	case "rm":
+		return cmdRm(config, r, opts.Args)
+	case "pull":
+		return cmdPull(config, r, opts.Profiles, opts.Args)
 	case "status", "ps", "ls":
 		return cmdStatus(config, r, opts.Profiles)
-	case "stop":
-		return cmdStop(config, r, opts.Profiles, opts.Args)
 	case "logs":
 		var names []string
 		follow := false
@@ -325,6 +576,8 @@ func run(args []string, r Runner) int {
 			}
 		}
 		return cmdLogs(config, r, opts.Profiles, names, follow, tail)
+	case "exec":
+		return cmdExec(config, r, opts.Args)
 	case "run":
 		return cmdRun(config, r, opts.Args)
 	default:

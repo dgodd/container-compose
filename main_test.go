@@ -57,6 +57,17 @@ func TestParseArgsUnknownOption(t *testing.T) {
 	}
 }
 
+func TestParseArgsProjectName(t *testing.T) {
+	t.Setenv("COMPOSE_PROFILES", "")
+	opts, err := parseArgs([]string{"-p", "Foo Bar", "status"})
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	if opts.ProjectName != "Foo Bar" {
+		t.Fatalf("project name = %q, want Foo Bar", opts.ProjectName)
+	}
+}
+
 func writeCompose(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -116,5 +127,69 @@ func TestRunOneOffWithGlobalFlags(t *testing.T) {
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "web-run-") {
 		t.Fatalf("expected a distinct one-off container name, got %v", args)
+	}
+}
+
+func TestSelectedServicesIncludesDependencies(t *testing.T) {
+	config := &Config{Services: map[string]*Service{
+		"a": {Key: "a"},
+		"b": {Key: "b", DependsOn: DependsOn{"a"}},
+		"c": {Key: "c", DependsOn: DependsOn{"b"}},
+	}}
+
+	got, err := selectedServices(config, []string{"c"}, nil, true)
+	if err != nil {
+		t.Fatalf("selectedServices: %v", err)
+	}
+	var keys []string
+	for _, svc := range got {
+		keys = append(keys, svc.Key)
+	}
+	if want := []string{"a", "b", "c"}; !reflect.DeepEqual(keys, want) {
+		t.Fatalf("got %v, want %v", keys, want)
+	}
+
+	// Without dependency expansion only the named service is selected.
+	got, err = selectedServices(config, []string{"c"}, nil, false)
+	if err != nil {
+		t.Fatalf("selectedServices: %v", err)
+	}
+	if len(got) != 1 || got[0].Key != "c" {
+		t.Fatalf("expected only c, got %v", got)
+	}
+}
+
+func TestDownStopsAndRemoves(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "system" {
+			return []byte(`{"status":"running"}`), nil
+		}
+		return []byte(`[{"status":"running"}]`), nil
+	}}
+
+	if code := run([]string{"-f", path, "down"}, r); code != 0 {
+		t.Fatalf("down exit = %d, want 0", code)
+	}
+	if len(r.runCalls) != 2 {
+		t.Fatalf("expected stop and delete, got %v", r.runCalls)
+	}
+	if r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
+		t.Fatalf("unexpected down calls: %v", r.runCalls)
+	}
+}
+
+func TestConfigCommandSkipsRuntime(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		t.Errorf("config should not call the runtime, got %v", args)
+		return nil, nil
+	}}
+
+	if code := run([]string{"-f", path, "config"}, r); code != 0 {
+		t.Fatalf("config exit = %d, want 0", code)
+	}
+	if len(r.outputCalls) != 0 {
+		t.Fatalf("expected no runtime calls, got %v", r.outputCalls)
 	}
 }

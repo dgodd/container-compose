@@ -614,8 +614,73 @@ func sanitizeProjectName(name string) string {
 	return result
 }
 
-// Warnings reports compose fields that are parsed but cannot be honored by the
-// container runtime, so users are not surprised when they are ignored.
+// PrintableYAML renders the resolved configuration (after interpolation,
+// overrides, and name resolution) for the `config` command.
+func (c *Config) PrintableYAML() ([]byte, error) {
+	services := map[string]interface{}{}
+	for key, svc := range c.Services {
+		data, err := yaml.Marshal(svc)
+		if err != nil {
+			return nil, err
+		}
+		var entry map[string]interface{}
+		if err := yaml.Unmarshal(data, &entry); err != nil {
+			return nil, err
+		}
+		entry["container_name"] = svc.Name
+		services[key] = stripEmpty(entry)
+	}
+	return yaml.Marshal(map[string]interface{}{
+		"name":     c.Name,
+		"services": services,
+	})
+}
+
+// stripEmpty removes empty scalars, slices, and maps so printed config stays
+// readable. Booleans set to false are also dropped, matching zero-value
+// semantics.
+func stripEmpty(v interface{}) interface{} {
+	switch v := v.(type) {
+	case map[string]interface{}:
+		out := map[string]interface{}{}
+		for key, value := range v {
+			cleaned := stripEmpty(value)
+			if isEmptyValue(cleaned) {
+				continue
+			}
+			out[key] = cleaned
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, 0, len(v))
+		for _, item := range v {
+			cleaned := stripEmpty(item)
+			if isEmptyValue(cleaned) {
+				continue
+			}
+			out = append(out, cleaned)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func isEmptyValue(v interface{}) bool {
+	switch v := v.(type) {
+	case nil:
+		return true
+	case string:
+		return v == ""
+	case bool:
+		return !v
+	case []interface{}:
+		return len(v) == 0
+	case map[string]interface{}:
+		return len(v) == 0
+	}
+	return false
+}
 func (c *Config) Warnings() []string {
 	keys := make([]string, 0, len(c.Services))
 	for key := range c.Services {

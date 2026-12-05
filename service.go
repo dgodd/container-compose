@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,10 +54,23 @@ func (s *Service) Inspect(r Runner) (*InspectData, error) {
 	return &inspectData[0], nil
 }
 
+// RunOptions controls how `container run` is invoked.
+type RunOptions struct {
+	// Detach runs the container in the background.
+	Detach bool
+	// OneOff removes the container when it stops, for `run` invocations.
+	OneOff bool
+	// Extra is appended as positional arguments after the image.
+	Extra []string
+}
+
 // RunArgs builds the argument list for `container run`.
-func (s *Service) RunArgs(detach bool, extra []string) ([]string, error) {
-	args := []string{"run", "--name", s.Name, "--rm"}
-	if detach {
+func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
+	args := []string{"run", "--name", s.Name}
+	if opts.OneOff {
+		args = append(args, "--rm")
+	}
+	if opts.Detach {
 		args = append(args, "--detach")
 	} else {
 		// Attached runs should keep stdin open for interactive commands.
@@ -134,16 +148,86 @@ func (s *Service) RunArgs(detach bool, extra []string) ([]string, error) {
 	args = append(args, s.Image)
 	args = append(args, leading...)
 	args = append(args, s.Command...)
-	args = append(args, extra...)
+	args = append(args, opts.Extra...)
 	return args, nil
 }
 
 // Start creates and starts the service container using `container run`.
-func (s *Service) Start(r Runner, detach bool, extra []string) error {
-	args, err := s.RunArgs(detach, extra)
+func (s *Service) Start(r Runner, opts RunOptions) error {
+	args, err := s.RunArgs(opts)
 	if err != nil {
 		return err
 	}
+	return r.Run(args...)
+}
+
+// RestartService stops (if running) and starts the service container,
+// creating it if it does not exist yet.
+func (s *Service) RestartService(r Runner) error {
+	data, err := s.Inspect(r)
+	switch {
+	case errors.Is(err, ErrContainerNotFound):
+		if err := s.EnsureImage(r); err != nil {
+			return err
+		}
+		return s.Start(r, RunOptions{Detach: true})
+	case err != nil:
+		return err
+	}
+	if data.Status == "running" {
+		if err := s.Stop(r); err != nil {
+			return err
+		}
+	}
+	return s.StartExisting(r)
+}
+
+// Remove deletes the service container.
+func (s *Service) Remove(r Runner) error {
+	return r.Run("delete", s.Name)
+}
+
+// Pull pulls the service image.
+func (s *Service) Pull(r Runner) error {
+	args := []string{"image", "pull"}
+	if s.Platform != "" {
+		args = append(args, "--platform", s.Platform)
+	}
+	args = append(args, s.Image)
+	return r.Run(args...)
+}
+
+// EnsureImage pulls the image according to the service's pull_policy:
+// always, never, or missing (the default).
+func (s *Service) EnsureImage(r Runner) error {
+	switch strings.ToLower(s.PullPolicy) {
+	case "always":
+		return s.Pull(r)
+	case "never":
+		if !imageAvailable(r, s.Image) {
+			return fmt.Errorf("image %s is not present and pull_policy is never", s.Image)
+		}
+		return nil
+	case "", "missing":
+		if !imageAvailable(r, s.Image) {
+			return s.Pull(r)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported pull_policy %q for service %s", s.PullPolicy, s.Key)
+	}
+}
+
+// Exec runs a command inside the running service container.
+func (s *Service) Exec(r Runner, argv []string) error {
+	args := []string{"exec"}
+	if isTerminal(os.Stdin) {
+		args = append(args, "-i", "-t")
+	} else {
+		args = append(args, "-i")
+	}
+	args = append(args, s.Name)
+	args = append(args, argv...)
 	return r.Run(args...)
 }
 
