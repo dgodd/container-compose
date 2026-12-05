@@ -2,85 +2,89 @@
 
 ## Overview
 
-`container-compose` is a lightweight Go tool that reads a `docker-compose.yml` file and manages containers using a macOS-native `container` runtime (Apple's container platform). It implements a subset of Docker Compose semantics — enough to start, stop, and check the status of a set of services defined in a YAML file.
+`container-compose` is a lightweight Go tool that reads a `docker-compose.yml` file and manages containers using the macOS-native `container` runtime (Apple's container platform). It implements a practical subset of Docker Compose semantics: enough to start, stop, restart, remove, exec into, and inspect a set of services.
 
 ## Project structure
 
 ```
 container-compose/
-├── main.go               # Single-file Go application
+├── main.go               # CLI parsing, command dispatch, usage
+├── config.go             # Compose model, interpolation, .env, overrides, ordering
+├── service.go            # Runtime methods: inspect/run/stop/restart/exec/pull/logs
+├── runner.go             # Runner interface over the `container` CLI + preflight
+├── *_test.go             # Unit tests (fake Runner, pure-function tests)
 ├── docker-compose.yml    # Service definitions (consumed at runtime)
 ├── AGENTS.md             # This file
 ├── README.md             # User-facing documentation
-├── go.mod / go.sum       # Go module definition (depends on gopkg.in/yaml.v3)
-├── .buildkite/           # Buildkite CI configuration
-├── .github/workflows/    # GitHub Actions CI configuration (build + release)
+├── go.mod / go.sum       # Go module (depends on gopkg.in/yaml.v3)
+├── .github/workflows/    # GitHub Actions CI (gofmt, vet, test, build, release)
 └── tmp/                  # Local working directory (gitignored)
 ```
 
+Everything stays in `package main`. If complexity grows further, extract a package rather than adding more files to `main`.
+
 ## Key design decisions
 
-- **Single-file application** — Everything lives in `main.go`. There is no framework, no sub-packages, and no external DI. Keep it this way unless complexity justifies extracting a package.
-- **No Docker dependency** — The tool shells out to a `container` binary (Apple's container runtime), not Docker. The JSON output format of `container inspect` is specific to this runtime.
-- **YAML-driven** — Reads `docker-compose.yml` from the current working directory at startup. Use `-f`/`--file` flag for an alternate path.
+- **No Docker dependency** — The tool shells out to a `container` binary (Apple's runtime), not Docker. CLI flags and inspect JSON are specific to this runtime.
+- **Testable runtime boundary** — All runtime calls go through the `Runner` interface (`Run` for streaming, `Output` for capture). Command logic should not call `exec.Command` directly; tests use `fakeRunner`. `ensureRuntime` is the only preflight hook.
+- **Persistent service containers** — Long-lived containers are *not* created with `--rm`; `stop`/`start` are meaningful and `down`/`rm` remove containers. One-off `run` uses `--rm`.
+- **YAML-driven** — Reads the compose file from the current directory by default; `-f`/`--file` selects another. Relative paths (volumes, env_file) resolve against the compose file's directory, not the CWD.
+- **Namespaced names** — Containers are `"<project>-<service>"` unless `container_name` is set. Project name precedence: `-p` → `COMPOSE_PROJECT_NAME` → top-level `name` → compose dir basename, then sanitized.
+
+## Config pipeline (`config.go`)
+
+1. Build an env map from `.env` + `os.Environ()` (shell wins).
+2. Read the base file, expand `${VAR}` / `$VAR` (operators `:-`, `-`, `:?`, `?`, `:+`, `+`, and `$$` escape), decode to a generic map.
+3. Find and deep-merge an override file (`<stem>.override<ext>`, both `.yml`/`.yaml` and `docker-compose`/`compose` stems). Maps merge, slices replace, scalars overwrite.
+4. Decode into `Config`/`Service`, then resolve project name, `Service.Key` (raw name), `Service.Name` (container name).
+5. `sortedServices` topologically sorts on **raw service keys** (dependencies first), appending cycles at the end.
 
 ## `container inspect` JSON format
 
-The Apple `container` tool returns inspect data in this shape:
-
 ```json
 [{
-  "configuration": {
-    "image": {
-      "reference": "docker.io/library/redis:7-alpine"
-    }
-  },
+  "configuration": { "image": { "reference": "docker.io/library/redis:7-alpine" } },
   "status": "running",
-  "networks": [{ ... }]
+  "networks": [{ "address": "...", "gateway": "...", "hostname": "...", "network": "..." }]
 }]
 ```
 
-Key fields used by the code:
-- `status` — top-level string: `"running"` or empty/absent when stopped.
-- `configuration.image.reference` — the full image reference used to create the container.
-- `networks` — array of network attachment info.
+- `status` — `"running"` or another state when stopped.
+- `configuration.image.reference` — used for image-mismatch warnings.
+- Errors containing `container not found` become `ErrContainerNotFound` (wrapped), so callers can distinguish "not created" from a runtime failure.
 
-## Supported `docker-compose.yml` fields
+## Runtime mapping notes
 
-Only the following fields are consumed (others are silently ignored):
-
-| YAML field | Go field | Notes |
-|---|---|---|
-| `services.<name>.image` | `Service.Image` | Required. Full image reference. |
-| `services.<name>.platform` | `Service.Platform` | `linux/amd64` → `--arch amd64` |
-| `services.<name>.environment` | `Service.Environment` | Passed as `--env` flags. Accepts array (`KEY=VALUE`) or hash (`KEY: VALUE`) form. |
-| `services.<name>.volumes` | `Service.Volumes` | Relative paths resolved with `os.Getwd()`, `./` prefix trimmed |
-| `services.<name>.ports` | `Service.Ports` | Passed as `-p` flags, supports `[host-ip:]host-port:container-port[/protocol]` |
-| `services.<name>.command` | `Service.Command` | Appended as positional args after the image on `container run` |
-| `services.<name>.entrypoint` | `Service.Entrypoint` | Passed as `--entrypoint` flag |
-| `services.<name>.depends_on` | `Service.DependsOn` | Used for startup ordering (topological sort) |
-| `services.<name>.deploy.resources.limits.memory` | `Service.Deploy.Resources.Limits.Memory` | Passed as `--memory` |
-
-**Not supported** (present in the YAML but ignored): `working_dir`, `deploy` (other than memory), `restart`, `networks`, `healthcheck`, etc.
+- Platforms pass through as `--platform linux/amd64` (the runtime supports `--os`/`--arch` too).
+- Volumes are translated to `--mount type=bind|volume,...`; `:ro` becomes `readonly`.
+- `stop_grace_period` maps to `stop --time <seconds>`.
+- `pull_policy` (`always`/`never`/`missing`) is enforced by `EnsureImage` before `container run`.
+- The runtime has no `--hostname`, `--privileged`, or `--add-host`; those fields are parsed, warned about, and ignored.
 
 ## Commands
 
-- **`container-compose start`** — For each service: inspect the container. If it exists and is running, skip. If it exists but is stopped, start it. If it doesn't exist, create and run it. Compares the container's image tag against `docker-compose.yml` and warns on mismatch. Repeats all warnings at the end.
-- **`container-compose status`** (or `ps`, `ls`) — Inspects each service and prints its status (or error if container doesn't exist).
-- **`container-compose stop`** — Stops each service's container.
-- **`container-compose logs`** — Prints or streams logs from all service containers. Supports `-f`/`--follow` and `-n N`.
+- **`start` / `up`** — For each selected service: if running, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Warns on image-tag mismatch (repo + tag/digest).
+- **`stop`** — `container stop` in reverse dependency order. Defaults to all services (ignores profiles) unless names are given.
+- **`restart`** — Stop if running, then start existing or create missing.
+- **`down`** — Stop (if running) then `container delete`, reverse dependency order.
+- **`rm [-f]`** — Delete stopped containers; `--force` stops them first.
+- **`status` / `ps` / `ls`** — Inspect each service; exits non-zero if any selected service is not running.
+- **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n N` tails.
+- **`exec <service> <cmd>`** — `container exec`, with `-i` and `-t` when attached to a TTY.
+- **`run <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`.
+- **`pull`** — `container image pull`, honoring platform.
+- **`config`** — Print resolved YAML via `Config.PrintableYAML`; does not touch the runtime.
 
-## Image version alerts
+## Testing
 
-When starting, the tool compares the tag of the image the container was created with against the tag in `docker-compose.yml`. This uses a simple "last colon" split — no registry resolution, no digest comparison. If the tags differ, a warning is printed immediately and repeated in a summary section at the end.
-
-## `container` runtime notes
-
-- The binary is `container` (must be on `$PATH`). System must be started with `container system start`.
-- Containers are created with `--detach --rm`. They are auto-removed on stop.
-- The `--dns-domain test` flag is hard-coded on new containers.
-- Container names are derived from the working directory name plus the service name (e.g. `myproject-db`) to avoid clashes between projects.
+- `go build ./... && go vet ./... && go test ./...`
+- `gofmt -l .` must be empty.
+- Pure logic (interpolation, env files, volume/image translation, ordering, arg building) is covered without the runtime. Add tests there rather than shelling out.
+- `fakeRunner` (in `test_helpers_test.go`) records calls and can script `Output` responses.
 
 ## Unfinished / TODO
 
-- `restart` policy is parsed in YAML but not passed to `container run` (the macOS `container` runtime does not support restart policies).
+- `restart` policies and `hostname`/`privileged`/`extra_hosts` are not supported by the runtime (warned and ignored).
+- Top-level `networks`/`volumes` are not created or managed; service `networks` are passed through as `--network`.
+- Health checks are not implemented; `depends_on` long-form conditions are treated as `service_started`.
+- Long-form `ports`/`volumes` syntax is not parsed.

@@ -2,93 +2,130 @@
 
 A lightweight alternative to `docker-compose` for macOS that manages containers using Apple's native `container` runtime instead of Docker.
 
+It implements a practical subset of Compose: enough to define services, start and stop them, run one-off commands, and inspect status — without the Docker dependency.
+
 ## Prerequisites
 
 - macOS with the [Apple `container` runtime](https://github.com/apple/container) installed and available on `$PATH`
-- The container system must be started:
+- The container system must be running:
 
   ```sh
   container system start
   ```
 
-- A `docker-compose.yml` file in the current working directory
+- A compose file (`docker-compose.yml` by default; use `-f` to select another name)
+
+Every runtime command performs a preflight check and tells you if the binary is missing or the system is not running.
 
 ## Installation
 
 ```sh
-git clone https://github.com/dgodd/container-compose
-cd container-compose
+go install github.com/dgodd/container-compose@latest
+```
+
+From a checkout:
+
+```sh
 go build -o container-compose .
-# optional: place on your PATH
+# optional: place it on your PATH
 ```
 
 ## Usage
 
-All commands read `docker-compose.yml` from the current directory by default. Use `-f <file>` to specify a different compose file.
-
 ```sh
-container-compose -f path/to/docker-compose.yml start
+container-compose [OPTIONS] <COMMAND> [ARGS]
 ```
 
-### `container-compose start`
+### Global options
 
-Creates and starts all services defined in `docker-compose.yml`. For each service:
-
-- If a container with that name already exists and is **running**, it is left alone.
-- If a container exists but is **stopped**, it is started with `container start`.
-- If no container exists, one is created and started with `container run`.
-
-If the image tag of an existing container differs from what's specified in `docker-compose.yml`, a warning is printed immediately and repeated in a summary at the end.
-
-```sh
-container-compose start
-```
-
-### `container-compose status` (or `ps`, `ls`)
-
-Prints the status of each service's container (e.g., `running`, or an error if the container does not exist).
-
-```sh
-container-compose status
-```
-
-### `container-compose stop`
-
-Stops all running service containers.
-
-```sh
-container-compose stop
-```
-
-### `container-compose logs`
-
-Prints or streams logs from all service containers. Supports the following flags:
-
-| Flag | Description |
+| Option | Description |
 |---|---|
-| `-f`, `--follow` | Follow log output (stream) |
-| `-n N` | Show only the last N lines |
+| `-f`, `--file <file>` | Compose file path (default: `docker-compose.yml`) |
+| `-p`, `--project-name <name>` | Project name (default: see [Project names](#project-names)) |
+| `--profile <name>` | Activate a profile; repeatable. `COMPOSE_PROFILES` is also honored (comma-separated). |
+| `-h`, `--help` | Show help |
+| `-v`, `--version` | Show version |
 
-```sh
-container-compose logs
-container-compose logs -f
-container-compose logs -n 50
-```
+Options may also use the `--flag=value` form.
 
-## Supported `docker-compose.yml` fields
+### Commands
 
-| Field | Example | Behavior |
-|---|---|---|
-| `services.<name>.image` | `redis:7-alpine` | Required. Full image reference. |
-| `services.<name>.platform` | `linux/amd64` | Translated to `--arch amd64` |
-| `services.<name>.environment` | `- FOO=bar` | Passed as `--env` flags. Accepts array or hash form. |
-| `services.<name>.volumes` | `- ./data:/data` | Relative paths resolved from CWD |
-| `services.<name>.ports` | `- 3306:3306` | Passed as `-p` flags |
-| `services.<name>.command` | `- mysqld` | Appended as positional args after the image |
-| `services.<name>.entrypoint` | `docker-entrypoint.sh` | Passed as `--entrypoint` flag |
-| `services.<name>.deploy.resources.limits.memory` | `2G` | Passed as `--memory` |
+| Command | Description |
+|---|---|
+| `up [services...]` | Alias for `start`. |
+| `start [services...]` | Create and start services. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
+| `stop [services...]` | Stop services (dependents first). With no names, stops **all** services regardless of active profiles. |
+| `restart [services...]` | Stop and start services, creating missing containers. |
+| `down [services...]` | Stop and remove service containers. |
+| `rm [-f] [services...]` | Remove stopped containers. `--force` stops running containers first. |
+| `status`, `ps`, `ls` | Show each service's status. Exits non-zero if any selected service is not running. |
+| `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n N` tails. Following multiple services runs concurrently. |
+| `exec <service> <cmd> [args...]` | Run a command in a running container (allocates a TTY when attached to one). |
+| `run <service> [cmd...]` | Run a one-off attached command in a throwaway (`--rm`) container with a distinct name. |
+| `pull [services...]` | Pull service images. |
+| `config` | Print the resolved configuration (after interpolation and overrides) and exit without touching the runtime. |
 
-Fields like `working_dir`, `restart`, and `networks` are parsed from YAML but silently ignored at runtime.
+`start`/`up`/`restart` pull images according to each service's `pull_policy` before creating a container.
+
+### Exit codes
+
+`0` on success, `1` when a service operation fails (and for `status` when a service is not running), `2` for usage errors.
+
+## Supported compose fields
+
+| YAML field | Behavior |
+|---|---|
+| `services.<name>.image` | Required. |
+| `services.<name>.platform` | Passed as `--platform` (e.g. `linux/amd64`). |
+| `services.<name>.ports` | Passed as `-p` (`[host-ip:]host-port:container-port[/protocol]`). |
+| `services.<name>.environment` | Array or mapping form; passed as `--env`. Bare `- KEY` entries inherit from the host. |
+| `services.<name>.env_file` | One or more env files, resolved relative to the compose file, overriding `.env`. Inline `environment` wins. |
+| `services.<name>.volumes` | Short syntax. Bind mounts (relative or absolute) become `--mount type=bind`; bare names become named volumes (`type=volume`). `:ro` is mapped to `readonly`. |
+| `services.<name>.command` | String or list; appended after the image. |
+| `services.<name>.entrypoint` | String or list (exec form); the first element is passed as `--entrypoint`, the rest become leading args. |
+| `services.<name>.working_dir` | Passed as `--workdir`. |
+| `services.<name>.user` | Passed as `--user`. |
+| `services.<name>.labels` | List or mapping; passed as `--label`. |
+| `services.<name>.cap_add`, `cap_drop` | Passed as `--cap-add` / `--cap-drop`. |
+| `services.<name>.tmpfs` | Passed as `--tmpfs`. |
+| `services.<name>.dns` | Passed as `--dns`. |
+| `services.<name>.networks` | Each entry is passed as `--network` (networks are not created). |
+| `services.<name>.init` | Passed as `--init`. |
+| `services.<name>.read_only` | Passed as `--read-only`. |
+| `services.<name>.shm_size` | Passed as `--shm-size`. |
+| `services.<name>.depends_on` | Short list or long mapping form. Used for startup ordering and dependency inclusion; health conditions are treated as `service_started`. |
+| `services.<name>.profiles` | Services are included when one of their profiles is active. |
+| `services.<name>.pull_policy` | `always`, `never`, or `missing` (default). |
+| `services.<name>.stop_grace_period` | Passed to `stop --time` (duration or seconds). |
+| `services.<name>.deploy.resources.limits.memory` | Passed as `--memory`. |
+| `services.<name>.deploy.resources.limits.cpus` | Passed as `--cpus`. |
+| `container_name` | Used verbatim as the container name. |
+| top-level `name` | Used as the project name when `-p`/`COMPOSE_PROJECT_NAME` are absent. |
+
+### Parsed but not supported
+
+These are accepted so existing files load, but they are ignored (a warning is printed): `restart`, `hostname`, `privileged`, `extra_hosts`. Other unknown fields are silently ignored.
+
+## Variable interpolation and `.env`
+
+`${VAR}`, `$VAR`, and the Compose operators `:-`, `-`, `:?`, `?`, `:+`, `+` are expanded in compose and override files. `$$` escapes a literal `$`.
+
+Values come from a `.env` file next to the compose file, overlaid by the process environment (the shell wins).
+
+## Project names
+
+Container names are `<project>-<service>` unless `container_name` is set. The project name is resolved in this order:
+
+1. `-p` / `--project-name`
+2. `COMPOSE_PROJECT_NAME`
+3. top-level `name` in the compose file
+4. the compose file's directory name
+
+The result is lowercased and sanitized to valid container-name characters.
+
+## Override files
+
+Alongside the base file, the tool looks for `<stem>.override<ext>` (for both `.yml`/`.yaml` and both `docker-compose`/`compose` stems) and deep-merges it. Maps merge recursively, slices are replaced, and scalars are overwritten.
 
 ## How it works
 
@@ -96,14 +133,23 @@ The tool shells out to Apple's `container` binary with commands like:
 
 ```sh
 container inspect <name>
-container run --detach --name <name> <image>
+container run --detach --name <name> --mount type=bind,source=<abs>,target=<path> <image>
 container start <name>
 container stop <name>
+container delete <name>
 ```
 
-Containers are created with `--rm` so they are automatically removed when stopped.
+Service containers are **persistent**: they are not created with `--rm`, so `stop`/`start` work as expected. Use `down` or `rm` to remove them. One-off `run` containers use `--rm`.
 
-Container names are prefixed with the working directory name to avoid clashes between projects (e.g., `myproject-db`).
+## Development
+
+```sh
+gofmt -l .
+go vet ./...
+go test ./...
+```
+
+CI runs the same checks before building the darwin/amd64 and darwin/arm64 binaries.
 
 ## License
 
