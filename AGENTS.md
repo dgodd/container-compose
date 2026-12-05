@@ -11,6 +11,7 @@ container-compose/
 ├── main.go               # CLI parsing, command dispatch, usage
 ├── config.go             # Compose model, interpolation, .env, overrides, ordering
 ├── service.go            # Runtime methods: inspect/run/stop/restart/exec/pull/logs
+├── project.go            # Label-based container listing and orphan detection
 ├── auth.go               # Registry login and auth-retry for `run`
 ├── runner.go             # Runner interface over the `container` CLI + preflight
 ├── *_test.go             # Unit tests (fake Runner, pure-function tests)
@@ -31,7 +32,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **Persistent service containers** — Long-lived containers are *not* created with `--rm`; `stop`/`start` are meaningful and `down`/`rm` remove containers. One-off `run` uses `--rm`.
 - **YAML-driven** — Reads the compose file from the current directory by default; `-f`/`--file` selects another. Relative paths (volumes, env_file) resolve against the compose file's directory, not the CWD.
 - **Namespaced names** — Containers are `"<project>-<service>"` unless `container_name` is set. Project name precedence: `-p` → `COMPOSE_PROJECT_NAME` → top-level `name` → compose dir basename, then sanitized.
-- **Config tracking** — Every container is labeled with `com.dgodd.container-compose.{project,service,config-hash}`. The hash is computed from the `container run` arguments (excluding tracking labels), so `up`/`start` can detect and recreate changed containers.
+- **Config tracking** — Every container is labeled with `com.dgodd.container-compose.{project,service,config-hash}`. The hash is computed from the `container run` arguments (excluding tracking labels), so `up`/`start` can detect and recreate changed containers. The project/service labels also drive `ps -a` and orphan removal via `container list`.
 
 ## Config pipeline (`config.go`)
 
@@ -72,9 +73,9 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **`start` / `up`** — For each selected service: if running and unchanged, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Containers whose config-hash label differs are stopped, removed, and recreated (`--force-recreate`/`--no-recreate` override this).
 - **`stop`** — `container stop` in reverse dependency order. Defaults to all services (ignores profiles) unless names are given.
 - **`restart`** — Stop if running, then start existing or create missing.
-- **`down`** — Stop (if running) then `container delete`, reverse dependency order.
+- **`down`** — Stop (if running) then `container delete`, reverse dependency order. `--remove-orphans` also deletes project containers for services no longer defined.
 - **`rm [-f]`** — Delete stopped containers; `--force` stops them first.
-- **`status` / `ps` / `ls`** — Inspect each service; exits non-zero if any selected service is not running.
+- **`status` / `ps` / `ls`** — Print a table from `container inspect`; `-a` adds project containers (including orphans) from `container list`. Exits non-zero if any selected service is not running.
 - **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n N` tails.
 - **`exec <service> <cmd>`** — `container exec`, with `-i` and `-t` when attached to a TTY.
 - **`run <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`.

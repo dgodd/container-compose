@@ -202,6 +202,10 @@ func TestParseStartArgs(t *testing.T) {
 	if !opts.forceRecreate || len(opts.names) != 1 || opts.names[0] != "web" {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
+	opts, err = parseStartArgs([]string{"--remove-orphans"})
+	if err != nil || !opts.removeOrphans {
+		t.Fatalf("expected --remove-orphans to be parsed: %+v err=%v", opts, err)
+	}
 	if _, err := parseStartArgs([]string{"--force-recreate", "--no-recreate"}); err == nil {
 		t.Fatal("expected an error for mutually exclusive recreate flags")
 	}
@@ -261,5 +265,104 @@ func TestUpForceRecreate(t *testing.T) {
 	}
 	if len(r.runCalls) != 2 || r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
 		t.Fatalf("expected stop+delete, got %v", r.runCalls)
+	}
+}
+
+func TestParseDownArgs(t *testing.T) {
+	opts, err := parseDownArgs([]string{"--remove-orphans", "web"})
+	if err != nil {
+		t.Fatalf("parseDownArgs: %v", err)
+	}
+	if !opts.removeOrphans || len(opts.names) != 1 || opts.names[0] != "web" {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if _, err := parseDownArgs([]string{"--bogus"}); err == nil {
+		t.Fatal("expected an error for an unknown option")
+	}
+}
+
+func TestBuildStatusRows(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	config, err := getConfig(path, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	r := upRunner(`[{"configuration":{"image":{"reference":"nginx:1"}},"status":{"state":"running"}}]`)
+
+	rows, notRunning := buildStatusRows(config, r, nil, false)
+	if len(rows) != 1 || rows[0].Service != "web" || rows[0].State != "running" || notRunning {
+		t.Fatalf("unexpected rows %+v notRunning=%v", rows, notRunning)
+	}
+}
+
+func projectListJSON(project string) string {
+	return `[` +
+		`{"configuration":{"id":"` + project + `-web","labels":{"com.dgodd.container-compose.project":"` + project + `","com.dgodd.container-compose.service":"web"},"image":{"reference":"nginx:1"}},"status":{"state":"running"}},` +
+		`{"configuration":{"id":"` + project + `-old","labels":{"com.dgodd.container-compose.project":"` + project + `","com.dgodd.container-compose.service":"old"},"image":{"reference":"busybox:1"}},"status":{"state":"exited"}}` +
+		`]`
+}
+
+func TestBuildStatusRowsAllIncludesOrphans(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	config, err := getConfig(path, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "system":
+			return []byte(`{"status":"running"}`), nil
+		case "inspect":
+			return []byte(`[{"configuration":{"image":{"reference":"nginx:1"}},"status":{"state":"running"}}]`), nil
+		case "list":
+			return []byte(projectListJSON(config.Name)), nil
+		}
+		return []byte(`[]`), nil
+	}}
+
+	rows, _ := buildStatusRows(config, r, nil, true)
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows, want 2: %+v", len(rows), rows)
+	}
+	foundOrphan := false
+	for _, row := range rows {
+		if row.Service == "old" {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("expected the orphan row, got %+v", rows)
+	}
+}
+
+func TestStartRemovesOrphans(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	config, err := getConfig(path, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "system":
+			return []byte(`{"status":"running"}`), nil
+		case "inspect":
+			return nil, ErrContainerNotFound
+		case "list":
+			return []byte(projectListJSON(config.Name)), nil
+		}
+		return []byte(`[]`), nil
+	}}
+
+	if code := run([]string{"-f", path, "up", "--remove-orphans"}, r); code != 0 {
+		t.Fatalf("up exit = %d, want 0", code)
+	}
+	found := false
+	for _, call := range r.runCalls {
+		if len(call) == 2 && call[0] == "delete" && call[1] == config.Name+"-old" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected the orphan to be deleted, got %v", r.runCalls)
 	}
 }

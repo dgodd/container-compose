@@ -52,13 +52,13 @@ Options may also use the `--flag=value` form.
 
 | Command | Description |
 |---|---|
-| `up [services...]` | Create/start services, recreating containers whose configuration changed. |
+| `up [services...]` | Create/start services, recreating containers whose configuration changed. Supports `--force-recreate`, `--no-recreate`, and `--remove-orphans`. |
 | `start [services...]` | Same as `up`. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
 | `stop [services...]` | Stop services (dependents first). With no names, stops **all** services regardless of active profiles. |
 | `restart [services...]` | Stop and start services, creating missing containers. |
-| `down [services...]` | Stop and remove service containers. |
+| `down [services...]` | Stop and remove service containers. `--remove-orphans` also removes containers for services no longer defined. |
 | `rm [-f] [services...]` | Remove stopped containers. `--force` stops running containers first. |
-| `status`, `ps`, `ls` | Show each service's status. Exits non-zero if any selected service is not running. |
+| `status`, `ps`, `ls` | Print a `NAME/SERVICE/STATUS/IMAGE` table. `-a`/`--all` also shows project containers for services no longer in the file. Exits non-zero if any selected service is not running. |
 | `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n N` tails. Following multiple services runs concurrently. |
 | `exec <service> <cmd> [args...]` | Run a command in a running container (allocates a TTY when attached to one). |
 | `run <service> [cmd...]` | Run a one-off attached command in a throwaway (`--rm`) container with a distinct name. |
@@ -125,6 +125,10 @@ Container names are `<project>-<service>` unless `container_name` is set. The pr
 4. the compose file's directory name
 
 The result is lowercased and sanitized to valid container-name characters.
+
+## Project tracking and orphans
+
+Every container is labeled with `com.dgodd.container-compose.project` and `.service`. `ps -a` lists all containers for the project, including **orphans** (containers whose service has been removed from the compose file). Pass `--remove-orphans` to `up`/`start` or `down` to stop and delete them.
 
 ## Override files
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"text/tabwriter"
 )
 
 // Version is set at build time via ldflags (e.g. -ldflags="-X main.Version=1.0.0").
@@ -139,6 +140,7 @@ type startOptions struct {
 	names         []string
 	forceRecreate bool
 	noRecreate    bool
+	removeOrphans bool
 }
 
 func parseStartArgs(args []string) (startOptions, error) {
@@ -149,6 +151,8 @@ func parseStartArgs(args []string) (startOptions, error) {
 			opts.forceRecreate = true
 		case "--no-recreate":
 			opts.noRecreate = true
+		case "--remove-orphans":
+			opts.removeOrphans = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return opts, fmt.Errorf("unknown option: %s", arg)
@@ -233,9 +237,33 @@ func cmdStart(config *Config, r Runner, profiles []string, args []string) int {
 	if failed {
 		return 1
 	}
+	if opts.removeOrphans {
+		if err := removeOrphans(config, r); err != nil {
+			return 1
+		}
+	}
 	return 0
 }
 
+func removeOrphans(config *Config, r Runner) error {
+	orphans, err := config.OrphanContainers(r)
+	if err != nil {
+		log.Println("ERROR:", err)
+		return err
+	}
+	failed := false
+	for _, orphan := range orphans {
+		log.Printf("Removing orphan container %s (service %s)\n", orphan.Name, orphan.Service)
+		if err := orphan.Remove(r); err != nil {
+			log.Println("ERROR:", err)
+			failed = true
+		}
+	}
+	if failed {
+		return fmt.Errorf("failed to remove one or more orphan containers")
+	}
+	return nil
+}
 func recreateService(r Runner, service *Service, data *InspectData) error {
 	// Pull before removing the old container so a failed pull leaves it intact.
 	if err := service.EnsureImage(r); err != nil {
@@ -252,28 +280,76 @@ func recreateService(r Runner, service *Service, data *InspectData) error {
 	return service.Start(r, RunOptions{Detach: true})
 }
 
-func cmdStatus(config *Config, r Runner, profiles []string) int {
+type statusRow struct {
+	Name    string
+	Service string
+	State   string
+	Image   string
+}
+
+func buildStatusRows(config *Config, r Runner, profiles []string, showAll bool) ([]statusRow, bool) {
+	services := servicesByProfile(config, profiles)
+	var rows []statusRow
 	notRunning := false
-	for _, service := range servicesByProfile(config, profiles) {
+	listed := map[string]bool{}
+	for _, service := range services {
+		listed[service.Name] = true
 		inspectData, err := service.Inspect(r)
 		switch {
 		case errors.Is(err, ErrContainerNotFound):
-			availability := "not pulled"
-			if imageAvailable(r, service.Image) {
-				availability = "available"
-			}
-			log.Printf("Service %s: not created (image %s %s)\n", service.Name, service.Image, availability)
+			rows = append(rows, statusRow{service.Name, service.Key, "not created", service.Image})
 			notRunning = true
 		case err != nil:
-			log.Printf("Service %s: error: %v\n", service.Name, err)
+			rows = append(rows, statusRow{service.Name, service.Key, "error", service.Image})
 			notRunning = true
 		default:
-			log.Printf("Service %s: %s\n", service.Name, inspectData.Status.State)
+			image := service.Image
+			if ref := inspectData.Configuration.Image.Reference; ref != "" {
+				image = ref
+			}
+			rows = append(rows, statusRow{service.Name, service.Key, inspectData.Status.State, image})
 			if inspectData.Status.State != "running" {
 				notRunning = true
 			}
 		}
 	}
+	if showAll {
+		containers, err := config.ProjectContainers(r)
+		if err != nil {
+			log.Println("ERROR:", err)
+			notRunning = true
+		} else {
+			for _, container := range containers {
+				if listed[container.Name] {
+					continue
+				}
+				rows = append(rows, statusRow{container.Name, container.Service, container.State, container.Image})
+			}
+		}
+	}
+	return rows, notRunning
+}
+
+func cmdStatus(config *Config, r Runner, profiles []string, args []string) int {
+	showAll := false
+	for _, arg := range args {
+		switch arg {
+		case "-a", "--all":
+			showAll = true
+		default:
+			fmt.Fprintf(os.Stderr, "unknown option: %s\n", arg)
+			return 2
+		}
+	}
+
+	rows, notRunning := buildStatusRows(config, r, profiles, showAll)
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tSERVICE\tSTATUS\tIMAGE")
+	for _, row := range rows {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", row.Name, row.Service, row.State, row.Image)
+	}
+	w.Flush()
+
 	if notRunning {
 		return 1
 	}
@@ -305,8 +381,34 @@ func cmdStop(config *Config, r Runner, names []string) int {
 	return 0
 }
 
-func cmdDown(config *Config, r Runner, names []string) int {
-	services, err := selectionWithNames(config, names, false)
+type downOptions struct {
+	names         []string
+	removeOrphans bool
+}
+
+func parseDownArgs(args []string) (downOptions, error) {
+	var opts downOptions
+	for _, arg := range args {
+		switch arg {
+		case "--remove-orphans":
+			opts.removeOrphans = true
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return opts, fmt.Errorf("unknown option: %s", arg)
+			}
+			opts.names = append(opts.names, arg)
+		}
+	}
+	return opts, nil
+}
+
+func cmdDown(config *Config, r Runner, args []string) int {
+	opts, err := parseDownArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	services, err := selectionWithNames(config, opts.names, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -333,6 +435,11 @@ func cmdDown(config *Config, r Runner, names []string) int {
 		log.Printf("Removing service %s\n", service.Name)
 		if err := service.Remove(r); err != nil {
 			downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
+		}
+	}
+	if opts.removeOrphans {
+		if err := removeOrphans(config, r); err != nil {
+			downErrors = append(downErrors, err.Error())
 		}
 	}
 	if len(downErrors) > 0 {
@@ -575,9 +682,9 @@ Commands:
   start [services...]  Start services, creating containers if needed
   stop [services...]   Stop services
   restart [services...] Restart services (creating them if needed)
-  down [services...]   Stop and remove service containers
+  down [--remove-orphans] [services...]  Stop and remove service containers
   rm [-f] [services...] Remove stopped service containers
-  status, ps, ls       Show the status of all services
+  status, ps, ls [-a]  Show service status as a table (-a includes orphans)
   logs [services...]   Print or stream logs (-f to follow, -n N for tail)
   exec <service> <cmd> Run a command in a running service container
   run <service> [cmd]  Run a one-off command for a service (attached)
@@ -588,7 +695,8 @@ Commands:
 'start' and 'restart' include the dependencies of explicitly named services.
 'stop', 'down', and 'rm' operate on all services unless names are given.
 'up'/'start' recreate containers whose configuration changed; pass
-'--force-recreate' or '--no-recreate' to control this.
+'--force-recreate' or '--no-recreate' to control this. Use '--remove-orphans'
+to remove containers for services no longer defined in the compose file.
 
 Run 'container-compose <command> --help' for more information on a command.
 ` + "\n")
@@ -648,7 +756,7 @@ func run(args []string, r Runner) int {
 	case "login":
 		return cmdLogin(config, r, opts.Profiles, opts.Args)
 	case "status", "ps", "ls":
-		return cmdStatus(config, r, opts.Profiles)
+		return cmdStatus(config, r, opts.Profiles, opts.Args)
 	case "logs":
 		var names []string
 		follow := false
