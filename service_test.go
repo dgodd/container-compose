@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -164,9 +165,8 @@ func TestRunArgsDetachFlag(t *testing.T) {
 	if hasSubsequence(args, []string{"--detach"}) {
 		t.Fatalf("did not expect --detach in %v", args)
 	}
-	got := args[len(args)-1]
-	if got != "nginx:1" {
-		t.Fatalf("expected image last, got %q in %v", got, args)
+	if !hasSubsequence(args, []string{"nginx:1"}) {
+		t.Fatalf("expected image in %v", args)
 	}
 	if !reflect.DeepEqual(args[:1], []string{"run"}) {
 		t.Fatalf("unexpected args: %v", args)
@@ -356,5 +356,78 @@ func TestRemove(t *testing.T) {
 	}
 	if want := [][]string{{"delete", "proj-web"}}; !reflect.DeepEqual(r.runCalls, want) {
 		t.Fatalf("got %v, want %v", r.runCalls, want)
+	}
+}
+
+func trackingLabel(args []string, key string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--label" && strings.HasPrefix(args[i+1], key+"=") {
+			return strings.TrimPrefix(args[i+1], key+"=")
+		}
+	}
+	return ""
+}
+
+func TestRunArgsTrackingLabelsAndHash(t *testing.T) {
+	service := &Service{Key: "web", Name: "proj-web", Project: "proj", Image: "nginx:1"}
+	args, err := service.RunArgs(RunOptions{Detach: true})
+	if err != nil {
+		t.Fatalf("RunArgs: %v", err)
+	}
+	if got := trackingLabel(args, labelProject); got != "proj" {
+		t.Fatalf("project label = %q, want proj", got)
+	}
+	if got := trackingLabel(args, labelService); got != "web" {
+		t.Fatalf("service label = %q, want web", got)
+	}
+	hash := trackingLabel(args, labelConfigHash)
+	if hash == "" {
+		t.Fatal("missing config-hash label")
+	}
+	desired, err := service.DesiredConfigHash()
+	if err != nil {
+		t.Fatalf("DesiredConfigHash: %v", err)
+	}
+	if hash != desired {
+		t.Fatalf("label hash %q != desired %q", hash, desired)
+	}
+
+	service.Image = "nginx:2"
+	changedHash, err := service.DesiredConfigHash()
+	if err != nil {
+		t.Fatalf("DesiredConfigHash: %v", err)
+	}
+	if changedHash == desired {
+		t.Fatal("config hash did not change when the image changed")
+	}
+}
+
+func TestNeedsRecreate(t *testing.T) {
+	service := &Service{Key: "web", Name: "proj-web", Project: "proj", Image: "nginx:1"}
+	desired, err := service.DesiredConfigHash()
+	if err != nil {
+		t.Fatalf("DesiredConfigHash: %v", err)
+	}
+
+	data := &InspectData{}
+	data.Configuration.Image.Reference = "nginx:1"
+	data.Configuration.Labels = map[string]string{labelConfigHash: desired}
+	if changed, _, err := service.NeedsRecreate(data); err != nil || changed {
+		t.Fatalf("expected no recreate for matching hash (changed=%v err=%v)", changed, err)
+	}
+
+	data.Configuration.Labels[labelConfigHash] = "stale"
+	if changed, reason, _ := service.NeedsRecreate(data); !changed || reason != "configuration changed" {
+		t.Fatalf("expected configuration change (changed=%v reason=%q)", changed, reason)
+	}
+
+	// Containers created before tracking was added are compared by image.
+	data.Configuration.Labels = nil
+	if changed, _, _ := service.NeedsRecreate(data); changed {
+		t.Fatal("expected no recreate for an untracked container with the same image")
+	}
+	data.Configuration.Image.Reference = "nginx:2"
+	if changed, reason, _ := service.NeedsRecreate(data); !changed || reason != "image changed" {
+		t.Fatalf("expected image change (changed=%v reason=%q)", changed, reason)
 	}
 }

@@ -193,3 +193,73 @@ func TestConfigCommandSkipsRuntime(t *testing.T) {
 		t.Fatalf("expected no runtime calls, got %v", r.outputCalls)
 	}
 }
+
+func TestParseStartArgs(t *testing.T) {
+	opts, err := parseStartArgs([]string{"web", "--force-recreate"})
+	if err != nil {
+		t.Fatalf("parseStartArgs: %v", err)
+	}
+	if !opts.forceRecreate || len(opts.names) != 1 || opts.names[0] != "web" {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if _, err := parseStartArgs([]string{"--force-recreate", "--no-recreate"}); err == nil {
+		t.Fatal("expected an error for mutually exclusive recreate flags")
+	}
+	if _, err := parseStartArgs([]string{"--bogus"}); err == nil {
+		t.Fatal("expected an error for an unknown option")
+	}
+}
+
+func upRunner(inspectJSON string) *fakeRunner {
+	return &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "system" {
+			return []byte(`{"status":"running"}`), nil
+		}
+		if len(args) > 0 && args[0] == "inspect" {
+			return []byte(inspectJSON), nil
+		}
+		return []byte(`[]`), nil
+	}}
+}
+
+func TestUpRecreatesChangedContainer(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"},"labels":{"com.dgodd.container-compose.config-hash":"stale"}},"status":{"state":"running"}}]`
+	r := upRunner(inspectJSON)
+
+	if code := run([]string{"-f", path, "up"}, r); code != 0 {
+		t.Fatalf("up exit = %d, want 0", code)
+	}
+	if len(r.runCalls) != 2 || r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
+		t.Fatalf("expected stop+delete, got %v", r.runCalls)
+	}
+	if len(r.runStderrCalls) != 1 || r.runStderrCalls[0][0] != "run" {
+		t.Fatalf("expected a create run, got %v", r.runStderrCalls)
+	}
+}
+
+func TestUpNoRecreateLeavesChangedContainer(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"},"labels":{"com.dgodd.container-compose.config-hash":"stale"}},"status":{"state":"running"}}]`
+	r := upRunner(inspectJSON)
+
+	if code := run([]string{"-f", path, "up", "--no-recreate"}, r); code != 0 {
+		t.Fatalf("up exit = %d, want 0", code)
+	}
+	if len(r.runCalls) != 0 || len(r.runStderrCalls) != 0 {
+		t.Fatalf("expected no container changes, got run=%v stderr=%v", r.runCalls, r.runStderrCalls)
+	}
+}
+
+func TestUpForceRecreate(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"}},"status":{"state":"running"}}]`
+	r := upRunner(inspectJSON)
+
+	if code := run([]string{"-f", path, "up", "--force-recreate"}, r); code != 0 {
+		t.Fatalf("up exit = %d, want 0", code)
+	}
+	if len(r.runCalls) != 2 || r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
+		t.Fatalf("expected stop+delete, got %v", r.runCalls)
+	}
+}

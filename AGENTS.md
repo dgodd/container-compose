@@ -31,6 +31,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **Persistent service containers** — Long-lived containers are *not* created with `--rm`; `stop`/`start` are meaningful and `down`/`rm` remove containers. One-off `run` uses `--rm`.
 - **YAML-driven** — Reads the compose file from the current directory by default; `-f`/`--file` selects another. Relative paths (volumes, env_file) resolve against the compose file's directory, not the CWD.
 - **Namespaced names** — Containers are `"<project>-<service>"` unless `container_name` is set. Project name precedence: `-p` → `COMPOSE_PROJECT_NAME` → top-level `name` → compose dir basename, then sanitized.
+- **Config tracking** — Every container is labeled with `com.dgodd.container-compose.{project,service,config-hash}`. The hash is computed from the `container run` arguments (excluding tracking labels), so `up`/`start` can detect and recreate changed containers.
 
 ## Config pipeline (`config.go`)
 
@@ -68,7 +69,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 
 ## Commands
 
-- **`start` / `up`** — For each selected service: if running, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Warns on image-tag mismatch (repo + tag/digest).
+- **`start` / `up`** — For each selected service: if running and unchanged, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Containers whose config-hash label differs are stopped, removed, and recreated (`--force-recreate`/`--no-recreate` override this).
 - **`stop`** — `container stop` in reverse dependency order. Defaults to all services (ignores profiles) unless names are given.
 - **`restart`** — Stop if running, then start existing or create missing.
 - **`down`** — Stop (if running) then `container delete`, reverse dependency order.

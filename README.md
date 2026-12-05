@@ -52,8 +52,8 @@ Options may also use the `--flag=value` form.
 
 | Command | Description |
 |---|---|
-| `up [services...]` | Alias for `start`. |
-| `start [services...]` | Create and start services. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
+| `up [services...]` | Create/start services, recreating containers whose configuration changed. |
+| `start [services...]` | Same as `up`. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
 | `stop [services...]` | Stop services (dependents first). With no names, stops **all** services regardless of active profiles. |
 | `restart [services...]` | Stop and start services, creating missing containers. |
 | `down [services...]` | Stop and remove service containers. |
@@ -67,6 +67,8 @@ Options may also use the `--flag=value` form.
 | `config` | Print the resolved configuration (after interpolation and overrides) and exit without touching the runtime. |
 
 `start`/`up`/`restart` pull images according to each service's `pull_policy` before creating a container. If a `run` fails with a registry authentication error (401/unauthorized/etc.), the tool attempts a `login` and retries once.
+
+Containers are labeled with a hash of their resolved configuration. On `up`/`start`, a container whose configuration changed (image, environment, command, mounts, etc.) is stopped, removed, and recreated. Use `--force-recreate` to always recreate and `--no-recreate` to only start existing containers and report changes.
 
 ### Exit codes
 

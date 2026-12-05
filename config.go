@@ -30,6 +30,8 @@ type Service struct {
 	Name string `yaml:"-"`
 	// ProjectDir is inherited from Config and used to resolve relative paths.
 	ProjectDir string `yaml:"-"`
+	// Project is the resolved project name (same as Config.Name).
+	Project string `yaml:"-"`
 
 	ContainerName string             `yaml:"container_name"`
 	Image         string             `yaml:"image"`
@@ -128,6 +130,7 @@ func getConfig(path string, explicitProject string) (*Config, error) {
 
 	for key, service := range config.Services {
 		service.Key = key
+		service.Project = config.Name
 		service.ProjectDir = projectDir
 		if service.ContainerName != "" {
 			service.Name = service.ContainerName

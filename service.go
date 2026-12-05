@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,8 @@ type InspectConfigImage struct {
 
 // InspectConfiguration is the configuration section of `container inspect` output.
 type InspectConfiguration struct {
-	Image InspectConfigImage `json:"image"`
+	Image  InspectConfigImage `json:"image"`
+	Labels map[string]string  `json:"labels"`
 }
 
 // InspectStatus is the nested status object returned by `container inspect`.
@@ -69,8 +71,68 @@ type RunOptions struct {
 	Extra []string
 }
 
-// RunArgs builds the argument list for `container run`.
+// Tracking labels applied to every container this tool creates. They support
+// configuration-change detection and project/orphan discovery.
+const (
+	labelProject    = "com.dgodd.container-compose.project"
+	labelService    = "com.dgodd.container-compose.service"
+	labelConfigHash = "com.dgodd.container-compose.config-hash"
+)
+
+// RunArgs builds the full `container run` argument list, including tracking
+// labels. The config hash is computed from the runtime arguments *before* the
+// tracking labels are appended, so it reflects only the desired configuration.
 func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
+	args, err := s.buildRunArgs(opts)
+	if err != nil {
+		return nil, err
+	}
+	hash := configHash(args)
+	args = append(args,
+		"--label", labelProject+"="+s.Project,
+		"--label", labelService+"="+s.Key,
+		"--label", labelConfigHash+"="+hash,
+	)
+	return args, nil
+}
+
+// DesiredConfigHash returns the hash of the arguments that would create the
+// service's long-lived container.
+func (s *Service) DesiredConfigHash() (string, error) {
+	args, err := s.buildRunArgs(RunOptions{Detach: true})
+	if err != nil {
+		return "", err
+	}
+	return configHash(args), nil
+}
+
+func configHash(args []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
+	return fmt.Sprintf("%x", sum)
+}
+
+// NeedsRecreate reports whether an existing container was created from a
+// different configuration. Containers created before tracking was introduced
+// are compared by image reference only.
+func (s *Service) NeedsRecreate(data *InspectData) (bool, string, error) {
+	desired, err := s.DesiredConfigHash()
+	if err != nil {
+		return false, "", err
+	}
+	if actual := data.Configuration.Labels[labelConfigHash]; actual != "" {
+		if actual != desired {
+			return true, "configuration changed", nil
+		}
+		return false, "", nil
+	}
+	if ref := data.Configuration.Image.Reference; ref != "" && imageDiffers(s.Image, ref) {
+		return true, "image changed", nil
+	}
+	return false, "", nil
+}
+
+// buildRunArgs builds the runtime arguments without tracking labels.
+func (s *Service) buildRunArgs(opts RunOptions) ([]string, error) {
 	args := []string{"run", "--name", s.Name}
 	if opts.OneOff {
 		args = append(args, "--rm")

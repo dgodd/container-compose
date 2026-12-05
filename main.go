@@ -135,24 +135,75 @@ func selectionWithNames(config *Config, names []string, withDependencies bool) (
 	return selectedServices(config, names, nil, withDependencies)
 }
 
-func cmdStart(config *Config, r Runner, profiles, names []string) int {
-	services, err := selectedServices(config, names, profiles, true)
+type startOptions struct {
+	names         []string
+	forceRecreate bool
+	noRecreate    bool
+}
+
+func parseStartArgs(args []string) (startOptions, error) {
+	var opts startOptions
+	for _, arg := range args {
+		switch arg {
+		case "--force-recreate":
+			opts.forceRecreate = true
+		case "--no-recreate":
+			opts.noRecreate = true
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return opts, fmt.Errorf("unknown option: %s", arg)
+			}
+			opts.names = append(opts.names, arg)
+		}
+	}
+	if opts.forceRecreate && opts.noRecreate {
+		return opts, fmt.Errorf("--force-recreate and --no-recreate are mutually exclusive")
+	}
+	return opts, nil
+}
+
+func cmdStart(config *Config, r Runner, profiles []string, args []string) int {
+	opts, err := parseStartArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	services, err := selectedServices(config, opts.names, profiles, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
-	var alerts []string
 	failed := false
 	for _, service := range services {
 		inspectData, err := service.Inspect(r)
 		switch {
 		case err == nil:
-			if ref := inspectData.Configuration.Image.Reference; ref != "" && imageDiffers(service.Image, ref) {
-				alert := fmt.Sprintf("WARNING: Service %s is using image %s but docker-compose.yml specifies %s",
-					service.Name, ref, service.Image)
-				log.Println(alert)
-				alerts = append(alerts, alert)
+			recreate := opts.forceRecreate
+			reason := "--force-recreate"
+			if !recreate {
+				changed, changeReason, cerr := service.NeedsRecreate(inspectData)
+				if cerr != nil {
+					log.Println("ERROR:", cerr)
+					failed = true
+					continue
+				}
+				if changed {
+					if opts.noRecreate {
+						log.Printf("Service %s needs recreation (%s), but --no-recreate was given\n", service.Name, changeReason)
+					} else {
+						recreate = true
+						reason = changeReason
+					}
+				}
+			}
+			if recreate {
+				log.Printf("Recreating service %s (%s)\n", service.Name, reason)
+				if err := recreateService(r, service, inspectData); err != nil {
+					log.Println("ERROR:", err)
+					failed = true
+				}
+				continue
 			}
 			if inspectData.Status.State == "running" {
 				log.Printf("Service %s is already running\n", service.Name)
@@ -179,17 +230,26 @@ func cmdStart(config *Config, r Runner, profiles, names []string) int {
 			failed = true
 		}
 	}
-
-	if len(alerts) > 0 {
-		log.Println("--- Image version alerts ---")
-		for _, alert := range alerts {
-			log.Println(alert)
-		}
-	}
 	if failed {
 		return 1
 	}
 	return 0
+}
+
+func recreateService(r Runner, service *Service, data *InspectData) error {
+	// Pull before removing the old container so a failed pull leaves it intact.
+	if err := service.EnsureImage(r); err != nil {
+		return err
+	}
+	if data.Status.State == "running" {
+		if err := service.Stop(r); err != nil {
+			return err
+		}
+	}
+	if err := service.Remove(r); err != nil {
+		return err
+	}
+	return service.Start(r, RunOptions{Detach: true})
 }
 
 func cmdStatus(config *Config, r Runner, profiles []string) int {
@@ -511,7 +571,7 @@ Options:
   -v, --version             Show version information and exit
 
 Commands:
-  up [services...]     Create and start services (alias for start)
+  up [services...]     Create/start services, recreating changed containers
   start [services...]  Start services, creating containers if needed
   stop [services...]   Stop services
   restart [services...] Restart services (creating them if needed)
@@ -527,6 +587,8 @@ Commands:
 
 'start' and 'restart' include the dependencies of explicitly named services.
 'stop', 'down', and 'rm' operate on all services unless names are given.
+'up'/'start' recreate containers whose configuration changed; pass
+'--force-recreate' or '--no-recreate' to control this.
 
 Run 'container-compose <command> --help' for more information on a command.
 ` + "\n")
