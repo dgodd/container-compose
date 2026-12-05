@@ -11,6 +11,7 @@ container-compose/
 ├── main.go               # CLI parsing, command dispatch, usage
 ├── config.go             # Compose model, interpolation, .env, overrides, ordering
 ├── service.go            # Runtime methods: inspect/run/stop/restart/exec/pull/logs
+├── auth.go               # Registry login and auth-retry for `run`
 ├── runner.go             # Runner interface over the `container` CLI + preflight
 ├── *_test.go             # Unit tests (fake Runner, pure-function tests)
 ├── docker-compose.yml    # Service definitions (consumed at runtime)
@@ -44,12 +45,15 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 ```json
 [{
   "configuration": { "image": { "reference": "docker.io/library/redis:7-alpine" } },
-  "status": "running",
-  "networks": [{ "address": "...", "gateway": "...", "hostname": "...", "network": "..." }]
+  "status": {
+    "state": "running",
+    "networks": [{ "ipv4Address": "...", "ipv4Gateway": "...", "hostname": "...", "network": "..." }]
+  }
 }]
 ```
 
-- `status` — `"running"` or another state when stopped.
+- `status.state` — `"running"` or another state when stopped. **Status is a nested object**, not a top-level string.
+- `status.networks[].ipv4Address` / `ipv4Gateway` — network details.
 - `configuration.image.reference` — used for image-mismatch warnings.
 - Errors containing `container not found` become `ErrContainerNotFound` (wrapped), so callers can distinguish "not created" from a runtime failure.
 
@@ -59,6 +63,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - Volumes are translated to `--mount type=bind|volume,...`; `:ro` becomes `readonly`.
 - `stop_grace_period` maps to `stop --time <seconds>`.
 - `pull_policy` (`always`/`never`/`missing`) is enforced by `EnsureImage` before `container run`.
+- Registry auth failures during `run` trigger a one-time login + retry (`auth.go`); `login` logs in to each image's registry up front. `RunCaptureStderr` exists on `Runner` to support this.
 - The runtime has no `--hostname`, `--privileged`, or `--add-host`; those fields are parsed, warned about, and ignored.
 
 ## Commands
@@ -73,6 +78,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **`exec <service> <cmd>`** — `container exec`, with `-i` and `-t` when attached to a TTY.
 - **`run <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`.
 - **`pull`** — `container image pull`, honoring platform.
+- **`login`** — Log in to each distinct registry used by the selected services (ECR via AWS CLI; others via env vars or prompt), then retry a failed `run` once.
 - **`config`** — Print resolved YAML via `Config.PrintableYAML`; does not touch the runtime.
 
 ## Testing

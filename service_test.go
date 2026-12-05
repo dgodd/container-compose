@@ -331,13 +331,13 @@ func TestRestartService(t *testing.T) {
 	if err := service.RestartService(r); err != nil {
 		t.Fatalf("RestartService: %v", err)
 	}
-	if len(r.runCalls) != 1 || r.runCalls[0][0] != "run" {
-		t.Fatalf("expected a run call, got %v", r.runCalls)
+	if len(r.runStderrCalls) != 1 || r.runStderrCalls[0][0] != "run" {
+		t.Fatalf("expected a run call, got %v", r.runStderrCalls)
 	}
 
 	// Running container is stopped then started.
 	r = &fakeRunner{outputFn: func(args []string) ([]byte, error) {
-		return []byte(`[{"status":"running"}]`), nil
+		return []byte(`[{"status":{"state":"running"}}]`), nil
 	}}
 	if err := service.RestartService(r); err != nil {
 		t.Fatalf("RestartService: %v", err)

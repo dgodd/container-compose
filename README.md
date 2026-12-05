@@ -63,9 +63,10 @@ Options may also use the `--flag=value` form.
 | `exec <service> <cmd> [args...]` | Run a command in a running container (allocates a TTY when attached to one). |
 | `run <service> [cmd...]` | Run a one-off attached command in a throwaway (`--rm`) container with a distinct name. |
 | `pull [services...]` | Pull service images. |
+| `login [services...]` | Log in to the registries used by service images. ECR uses the AWS CLI; other registries use `CONTAINER_REGISTRY_USERNAME`/`CONTAINER_REGISTRY_PASSWORD` or a prompt. |
 | `config` | Print the resolved configuration (after interpolation and overrides) and exit without touching the runtime. |
 
-`start`/`up`/`restart` pull images according to each service's `pull_policy` before creating a container.
+`start`/`up`/`restart` pull images according to each service's `pull_policy` before creating a container. If a `run` fails with a registry authentication error (401/unauthorized/etc.), the tool attempts a `login` and retries once.
 
 ### Exit codes
 

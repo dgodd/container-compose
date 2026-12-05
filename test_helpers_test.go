@@ -8,10 +8,12 @@ import (
 // fakeRunner is a Runner implementation for tests. outputFn/runFn let each
 // test decide how to respond to a given argument list.
 type fakeRunner struct {
-	runCalls    [][]string
-	outputCalls [][]string
-	runFn       func(args []string) error
-	outputFn    func(args []string) ([]byte, error)
+	runCalls       [][]string
+	outputCalls    [][]string
+	runStderrCalls [][]string
+	runFn          func(args []string) error
+	outputFn       func(args []string) ([]byte, error)
+	runStderrFn    func(args []string) (string, error)
 }
 
 func (f *fakeRunner) Run(args ...string) error {
@@ -28,6 +30,14 @@ func (f *fakeRunner) Output(args ...string) ([]byte, error) {
 		return f.outputFn(args)
 	}
 	return nil, nil
+}
+
+func (f *fakeRunner) RunCaptureStderr(args ...string) (string, error) {
+	f.runStderrCalls = append(f.runStderrCalls, append([]string(nil), args...))
+	if f.runStderrFn != nil {
+		return f.runStderrFn(args)
+	}
+	return "", nil
 }
 
 // argListsEqual compares captured argument lists.

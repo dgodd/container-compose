@@ -14,8 +14,8 @@ import (
 
 // Network is a network attachment reported by `container inspect`.
 type Network struct {
-	Address  string `json:"address"`
-	Gateway  string `json:"gateway"`
+	Address  string `json:"ipv4Address"`
+	Gateway  string `json:"ipv4Gateway"`
 	Hostname string `json:"hostname"`
 	Network  string `json:"network"`
 }
@@ -30,10 +30,15 @@ type InspectConfiguration struct {
 	Image InspectConfigImage `json:"image"`
 }
 
+// InspectStatus is the nested status object returned by `container inspect`.
+type InspectStatus struct {
+	State    string    `json:"state"`
+	Networks []Network `json:"networks"`
+}
+
 // InspectData is the subset of `container inspect` output used by this tool.
 type InspectData struct {
-	Status        string               `json:"status"`
-	Networks      []Network            `json:"networks"`
+	Status        InspectStatus        `json:"status"`
 	Configuration InspectConfiguration `json:"configuration"`
 }
 
@@ -155,13 +160,14 @@ func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
 	return args, nil
 }
 
-// Start creates and starts the service container using `container run`.
+// Start creates and starts the service container using `container run`,
+// retrying once after a registry login if the runtime reports an auth error.
 func (s *Service) Start(r Runner, opts RunOptions) error {
 	args, err := s.RunArgs(opts)
 	if err != nil {
 		return err
 	}
-	return r.Run(args...)
+	return runContainerWithAuthRetry(r, args, s.Image)
 }
 
 // RestartService stops (if running) and starts the service container,
@@ -177,7 +183,7 @@ func (s *Service) RestartService(r Runner) error {
 	case err != nil:
 		return err
 	}
-	if data.Status == "running" {
+	if data.Status.State == "running" {
 		if err := s.Stop(r); err != nil {
 			return err
 		}

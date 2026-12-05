@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -38,6 +39,9 @@ type Runner interface {
 	// Output invokes container with args, capturing stdout. Stderr is captured
 	// and exposed through the returned error.
 	Output(args ...string) ([]byte, error)
+	// RunCaptureStderr invokes container with args, streaming stdin/stdout
+	// while teeing stderr to the process, and returns the captured stderr.
+	RunCaptureStderr(args ...string) (string, error)
 }
 
 type execRunner struct{}
@@ -48,6 +52,16 @@ func (execRunner) Run(args ...string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func (execRunner) RunCaptureStderr(args ...string) (string, error) {
+	cmd := exec.Command("container", args...)
+	var stderr bytes.Buffer
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	err := cmd.Run()
+	return stderr.String(), err
 }
 
 func (execRunner) Output(args ...string) ([]byte, error) {

@@ -154,7 +154,7 @@ func cmdStart(config *Config, r Runner, profiles, names []string) int {
 				log.Println(alert)
 				alerts = append(alerts, alert)
 			}
-			if inspectData.Status == "running" {
+			if inspectData.Status.State == "running" {
 				log.Printf("Service %s is already running\n", service.Name)
 				continue
 			}
@@ -208,8 +208,8 @@ func cmdStatus(config *Config, r Runner, profiles []string) int {
 			log.Printf("Service %s: error: %v\n", service.Name, err)
 			notRunning = true
 		default:
-			log.Printf("Service %s: %s\n", service.Name, inspectData.Status)
-			if inspectData.Status != "running" {
+			log.Printf("Service %s: %s\n", service.Name, inspectData.Status.State)
+			if inspectData.Status.State != "running" {
 				notRunning = true
 			}
 		}
@@ -263,7 +263,7 @@ func cmdDown(config *Config, r Runner, names []string) int {
 			downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
 			continue
 		}
-		if inspectData.Status == "running" {
+		if inspectData.Status.State == "running" {
 			log.Printf("Stopping service %s\n", service.Name)
 			if err := service.Stop(r); err != nil {
 				downErrors = append(downErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
@@ -331,7 +331,7 @@ func cmdRm(config *Config, r Runner, args []string) int {
 			rmErrors = append(rmErrors, fmt.Sprintf("Service %s: %s", service.Name, err))
 			continue
 		}
-		if inspectData.Status == "running" {
+		if inspectData.Status.State == "running" {
 			if !force {
 				rmErrors = append(rmErrors, fmt.Sprintf("Service %s is running; stop it first or use --force", service.Name))
 				continue
@@ -388,6 +388,32 @@ func cmdExec(config *Config, r Runner, args []string) int {
 	}
 	if err := service.Exec(r, args[1:]); err != nil {
 		log.Println("ERROR:", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdLogin(config *Config, r Runner, profiles, names []string) int {
+	services, err := selectedServices(config, names, profiles, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	seen := map[string]bool{}
+	failed := false
+	for _, service := range services {
+		host := registryHost(service.Image)
+		if host == "" || seen[host] {
+			continue
+		}
+		seen[host] = true
+		log.Printf("Logging in to registry %s\n", host)
+		if err := loginToRegistry(host); err != nil {
+			log.Println("ERROR:", err)
+			failed = true
+		}
+	}
+	if failed {
 		return 1
 	}
 	return 0
@@ -496,6 +522,7 @@ Commands:
   exec <service> <cmd> Run a command in a running service container
   run <service> [cmd]  Run a one-off command for a service (attached)
   pull [services...]   Pull service images
+  login [services...]  Log in to the registries used by service images
   config               Print the resolved configuration and exit
 
 'start' and 'restart' include the dependencies of explicitly named services.
@@ -556,6 +583,8 @@ func run(args []string, r Runner) int {
 		return cmdRm(config, r, opts.Args)
 	case "pull":
 		return cmdPull(config, r, opts.Profiles, opts.Args)
+	case "login":
+		return cmdLogin(config, r, opts.Profiles, opts.Args)
 	case "status", "ps", "ls":
 		return cmdStatus(config, r, opts.Profiles)
 	case "logs":

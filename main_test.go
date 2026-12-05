@@ -117,10 +117,10 @@ func TestRunOneOffWithGlobalFlags(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("run exit = %d, want 0", code)
 	}
-	if len(r.runCalls) != 1 {
-		t.Fatalf("expected 1 run call, got %d: %v", len(r.runCalls), r.runCalls)
+	if len(r.runStderrCalls) != 1 {
+		t.Fatalf("expected 1 run call, got %d: %v", len(r.runStderrCalls), r.runStderrCalls)
 	}
-	args := r.runCalls[0]
+	args := r.runStderrCalls[0]
 	if !hasSubsequence(args, []string{"nginx:1", "echo", "hi"}) {
 		t.Fatalf("run args %v missing image/command", args)
 	}
@@ -165,7 +165,7 @@ func TestDownStopsAndRemoves(t *testing.T) {
 		if len(args) > 0 && args[0] == "system" {
 			return []byte(`{"status":"running"}`), nil
 		}
-		return []byte(`[{"status":"running"}]`), nil
+		return []byte(`[{"status":{"state":"running"}}]`), nil
 	}}
 
 	if code := run([]string{"-f", path, "down"}, r); code != 0 {
