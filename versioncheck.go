@@ -12,20 +12,22 @@ import (
 )
 
 const (
-	containerReleasesPage = "https://github.com/apple/container/releases"
-	versionCheckTTL       = 24 * time.Hour
+	appleContainerReleasesPage = "https://github.com/apple/container/releases"
+	selfReleasesPage           = "https://github.com/dgodd/container-compose/releases"
+	versionCheckTTL            = 24 * time.Hour
 )
 
 // Seams for tests.
 var (
-	versionCheckAPIURL   = "https://api.github.com/repos/apple/container/releases/latest"
-	versionCheckHTTP     = &http.Client{Timeout: 2 * time.Second}
-	versionCheckNow      = time.Now
-	versionCheckCacheDir = os.UserCacheDir
+	versionCheckAPIURL     = "https://api.github.com/repos/apple/container/releases/latest"
+	selfVersionCheckAPIURL = "https://api.github.com/repos/dgodd/container-compose/releases/latest"
+	versionCheckHTTP       = &http.Client{Timeout: 2 * time.Second}
+	versionCheckNow        = time.Now
+	versionCheckCacheDir   = os.UserCacheDir
 )
 
 // versionCheck runs after a command. It is a variable so tests can disable it.
-var versionCheck = func(r Runner) string { return containerVersionNotice(r) }
+var versionCheck = func(r Runner) string { return versionNotices(r) }
 
 type releaseInfo struct {
 	TagName   string    `json:"tag_name"`
@@ -33,30 +35,47 @@ type releaseInfo struct {
 	CheckedAt time.Time `json:"checked_at"`
 }
 
-// containerVersionNotice compares the local container CLI version with the
-// latest apple/container GitHub release. It returns "" when they match or the
-// check cannot be performed.
-func containerVersionNotice(r Runner) string {
+// versionNotices compares the local container CLI and this tool's own version
+// with their latest GitHub releases. It returns "" when they match or when the
+// checks cannot be performed.
+func versionNotices(r Runner) string {
 	if versionCheckDisabled() {
 		return ""
 	}
-	local, err := localContainerVersion(r)
-	if err != nil || local == "" {
-		return ""
+
+	var notices []string
+
+	// Local container CLI vs the latest apple/container release.
+	if local, err := localContainerVersion(r); err == nil && local != "" {
+		if latest, err := latestRelease(versionCheckAPIURL, "apple-container"); err == nil && latest.TagName != "" {
+			if normalizeVersion(local) != normalizeVersion(latest.TagName) {
+				notices = append(notices, fmt.Sprintf(
+					"container CLI %s differs from the latest apple/container release %s: %s",
+					local, normalizeVersion(latest.TagName), releaseLink(latest, appleContainerReleasesPage)))
+			}
+		}
 	}
-	latest, err := latestContainerRelease()
-	if err != nil || latest.TagName == "" {
-		return ""
+
+	// This tool vs the latest container-compose release. Dev builds have no
+	// meaningful version to compare.
+	if self := normalizeVersion(Version); self != "" && self != "dev" {
+		if latest, err := latestRelease(selfVersionCheckAPIURL, "container-compose"); err == nil && latest.TagName != "" {
+			if self != normalizeVersion(latest.TagName) {
+				notices = append(notices, fmt.Sprintf(
+					"container-compose %s differs from the latest container-compose release %s: %s",
+					self, normalizeVersion(latest.TagName), releaseLink(latest, selfReleasesPage)))
+			}
+		}
 	}
-	if normalizeVersion(local) == normalizeVersion(latest.TagName) {
-		return ""
+
+	return strings.Join(notices, "\n")
+}
+
+func releaseLink(info releaseInfo, fallback string) string {
+	if info.HTMLURL != "" {
+		return info.HTMLURL
 	}
-	link := latest.HTMLURL
-	if link == "" {
-		link = containerReleasesPage
-	}
-	return fmt.Sprintf("container CLI %s differs from the latest apple/container release %s: %s",
-		local, normalizeVersion(latest.TagName), link)
+	return fallback
 }
 
 func versionCheckDisabled() bool {
@@ -112,12 +131,12 @@ func normalizeVersion(v string) string {
 	return v
 }
 
-func latestContainerRelease() (releaseInfo, error) {
-	if cached, ok := readVersionCache(); ok {
+func latestRelease(apiURL, cacheKey string) (releaseInfo, error) {
+	if cached, ok := readVersionCache(cacheKey); ok {
 		return cached, nil
 	}
 
-	req, err := http.NewRequest(http.MethodGet, versionCheckAPIURL, nil)
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
 		return releaseInfo{}, err
 	}
@@ -141,20 +160,20 @@ func latestContainerRelease() (releaseInfo, error) {
 		return releaseInfo{}, err
 	}
 	info.CheckedAt = versionCheckNow()
-	writeVersionCache(info)
+	writeVersionCache(cacheKey, info)
 	return info, nil
 }
 
-func versionCachePath() (string, error) {
+func versionCachePath(key string) (string, error) {
 	dir, err := versionCheckCacheDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "container-compose", "version-check.json"), nil
+	return filepath.Join(dir, "container-compose", "version-"+key+".json"), nil
 }
 
-func readVersionCache() (releaseInfo, bool) {
-	path, err := versionCachePath()
+func readVersionCache(key string) (releaseInfo, bool) {
+	path, err := versionCachePath(key)
 	if err != nil {
 		return releaseInfo{}, false
 	}
@@ -172,8 +191,8 @@ func readVersionCache() (releaseInfo, bool) {
 	return info, true
 }
 
-func writeVersionCache(info releaseInfo) {
-	path, err := versionCachePath()
+func writeVersionCache(key string, info releaseInfo) {
+	path, err := versionCachePath(key)
 	if err != nil {
 		return
 	}

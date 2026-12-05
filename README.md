@@ -158,7 +158,12 @@ Set `CONTAINER_COMPOSE_DNS_DOMAIN` to pass `--dns-domain <domain>` to the runtim
 
 ## Version check
 
-After any runtime command (not `config`), the tool compares the local `container --version` with the latest [apple/container release](https://github.com/apple/container/releases). If they differ, it prints a notice with a link at the end of the command. The latest release is cached for 24 hours in the user cache directory. Set `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK=1` to disable the check.
+After any runtime command (not `config`), the tool compares:
+
+- the local `container --version` with the latest [apple/container release](https://github.com/apple/container/releases), and
+- its own version with the latest [container-compose release](https://github.com/dgodd/container-compose/releases).
+
+If either differs, it prints a notice with a link at the end of the command. Latest releases are fetched from the GitHub API and cached for 24 hours. Development builds (`Version == "dev"`) skip the self-check. Set `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK=1` to disable all checks.
 
 ## Development
 

@@ -71,7 +71,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - Top-level `networks`/`volumes` are created on `up`/`start` (`container network|volume create`) when missing and labeled with the project; `down` removes labeled project networks, and `down -v` removes labeled volumes. External/named resources are not removed.
 - Registry auth failures during `run` trigger a one-time login + retry (`auth.go`); `login` logs in to each image's registry up front. `RunCaptureStderr` exists on `Runner` to support this.
 - The runtime has no `--hostname`, `--privileged`, or `--add-host`; those fields are parsed, warned about, and ignored.
-- After runtime commands, `versioncheck.go` compares `container --version` with the latest apple/container release (24h cache, `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK` opt-out). The `versionCheck` hook is stubbed in `TestMain` so tests stay offline.
+- After runtime commands, `versioncheck.go` compares `container --version` with the latest apple/container release and the tool's own `Version` with the latest container-compose release (24h cache, `CONTAINER_COMPOSE_DISABLE_VERSION_CHECK` opt-out). Dev builds skip the self-check. The `versionCheck` hook is stubbed in `TestMain` so tests stay offline.
 
 ## Commands
 

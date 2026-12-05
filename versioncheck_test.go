@@ -14,6 +14,7 @@ func setupVersionCheck(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
 	oldURL := versionCheckAPIURL
+	oldSelfURL := selfVersionCheckAPIURL
 	oldClient := versionCheckHTTP
 	oldCacheDir := versionCheckCacheDir
 	oldNow := versionCheckNow
@@ -22,12 +23,14 @@ func setupVersionCheck(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Cleanup(func() {
 		server.Close()
 		versionCheckAPIURL = oldURL
+		selfVersionCheckAPIURL = oldSelfURL
 		versionCheckHTTP = oldClient
 		versionCheckCacheDir = oldCacheDir
 		versionCheckNow = oldNow
 	})
 
-	versionCheckAPIURL = server.URL
+	versionCheckAPIURL = server.URL + "/apple"
+	selfVersionCheckAPIURL = server.URL + "/self"
 	versionCheckHTTP = server.Client()
 	versionCheckCacheDir = func() (string, error) { return dir, nil }
 	versionCheckNow = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
@@ -80,7 +83,7 @@ func TestContainerVersionNoticeDiffers(t *testing.T) {
 		io.WriteString(w, `{"tag_name":"1.7.2","html_url":"https://example.test/1.7.2"}`)
 	}))
 
-	notice := containerVersionNotice(versionRunner("1.7.1"))
+	notice := versionNotices(versionRunner("1.7.1"))
 	for _, want := range []string{"1.7.1", "1.7.2", "https://example.test/1.7.2"} {
 		if !strings.Contains(notice, want) {
 			t.Errorf("notice %q missing %q", notice, want)
@@ -92,7 +95,7 @@ func TestContainerVersionNoticeMatches(t *testing.T) {
 	setupVersionCheck(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"tag_name":"1.7.1","html_url":"https://example.test/1.7.1"}`)
 	}))
-	if notice := containerVersionNotice(versionRunner("1.7.1")); notice != "" {
+	if notice := versionNotices(versionRunner("1.7.1")); notice != "" {
 		t.Fatalf("expected no notice for matching versions, got %q", notice)
 	}
 }
@@ -104,10 +107,10 @@ func TestContainerVersionNoticeUsesCache(t *testing.T) {
 		io.WriteString(w, `{"tag_name":"1.7.2","html_url":"https://example.test/1.7.2"}`)
 	}))
 	r := versionRunner("1.7.1")
-	if notice := containerVersionNotice(r); notice == "" {
+	if notice := versionNotices(r); notice == "" {
 		t.Fatal("expected a notice")
 	}
-	if notice := containerVersionNotice(r); notice == "" {
+	if notice := versionNotices(r); notice == "" {
 		t.Fatal("expected a notice from cache")
 	}
 	if hits != 1 {
@@ -120,7 +123,7 @@ func TestContainerVersionNoticeDisabled(t *testing.T) {
 		t.Error("API should not be called when the check is disabled")
 	}))
 	t.Setenv("CONTAINER_COMPOSE_DISABLE_VERSION_CHECK", "1")
-	if notice := containerVersionNotice(versionRunner("1.0.0")); notice != "" {
+	if notice := versionNotices(versionRunner("1.0.0")); notice != "" {
 		t.Fatalf("expected no notice, got %q", notice)
 	}
 }
@@ -129,7 +132,47 @@ func TestContainerVersionNoticeAPIError(t *testing.T) {
 	setupVersionCheck(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rate limited", http.StatusForbidden)
 	}))
-	if notice := containerVersionNotice(versionRunner("1.0.0")); notice != "" {
+	if notice := versionNotices(versionRunner("1.0.0")); notice != "" {
 		t.Fatalf("expected no notice on API error, got %q", notice)
+	}
+}
+
+func TestSelfVersionNotice(t *testing.T) {
+	oldVersion := Version
+	Version = "0.10.0"
+	t.Cleanup(func() { Version = oldVersion })
+
+	setupVersionCheck(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"tag_name":"0.11.0","html_url":"https://example.test/self"}`)
+	}))
+
+	// The local container CLI matches the (same) tag, so only the self notice
+	// should be produced.
+	notice := versionNotices(versionRunner("0.11.0"))
+	for _, want := range []string{"container-compose 0.10.0", "0.11.0", "https://example.test/self"} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("notice %q missing %q", notice, want)
+		}
+	}
+	if strings.Contains(notice, "apple/container") {
+		t.Errorf("unexpected container CLI notice: %q", notice)
+	}
+}
+
+func TestSelfVersionCheckSkippedForDev(t *testing.T) {
+	oldVersion := Version
+	Version = "dev"
+	t.Cleanup(func() { Version = oldVersion })
+
+	setupVersionCheck(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/self") {
+			t.Error("self API should not be called for dev builds")
+			return
+		}
+		io.WriteString(w, `{"tag_name":"1.7.1","html_url":"https://example.test/apple"}`)
+	}))
+
+	if notice := versionNotices(versionRunner("1.7.1")); notice != "" {
+		t.Fatalf("expected no notice, got %q", notice)
 	}
 }
