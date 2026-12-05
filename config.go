@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,39 +31,74 @@ type Service struct {
 	// ProjectDir is inherited from Config and used to resolve relative paths.
 	ProjectDir string `yaml:"-"`
 
-	Image       string             `yaml:"image"`
-	Platform    string             `yaml:"platform"`
-	Ports       []string           `yaml:"ports"`
-	Workdir     string             `yaml:"working_dir"`
-	Environment Environment        `yaml:"environment"`
-	Command     StringOrStringList `yaml:"command"`
-	Entrypoint  StringOrStringList `yaml:"entrypoint"`
-	DependsOn   DependsOn          `yaml:"depends_on"`
-	Volumes     []string           `yaml:"volumes"`
-	Profiles    []string           `yaml:"profiles"`
-	Restart     string             `yaml:"restart"`
-	Deploy      struct {
+	ContainerName string             `yaml:"container_name"`
+	Image         string             `yaml:"image"`
+	Platform      string             `yaml:"platform"`
+	Ports         []string           `yaml:"ports"`
+	Workdir       string             `yaml:"working_dir"`
+	Environment   Environment        `yaml:"environment"`
+	EnvFile       StringOrStringList `yaml:"env_file"`
+	Command       StringOrStringList `yaml:"command"`
+	Entrypoint    StringOrStringList `yaml:"entrypoint"`
+	DependsOn     DependsOn          `yaml:"depends_on"`
+	Volumes       []string           `yaml:"volumes"`
+	Profiles      []string           `yaml:"profiles"`
+	Restart       string             `yaml:"restart"`
+	PullPolicy    string             `yaml:"pull_policy"`
+
+	// Process options
+	User       string             `yaml:"user"`
+	Hostname   string             `yaml:"hostname"`
+	Init       bool               `yaml:"init"`
+	ReadOnly   bool               `yaml:"read_only"`
+	ShmSize    string             `yaml:"shm_size"`
+	Tmpfs      StringOrStringList `yaml:"tmpfs"`
+	CapAdd     StringOrStringList `yaml:"cap_add"`
+	CapDrop    StringOrStringList `yaml:"cap_drop"`
+	Privileged bool               `yaml:"privileged"`
+
+	// Network options
+	DNS        StringOrStringList `yaml:"dns"`
+	ExtraHosts StringOrStringList `yaml:"extra_hosts"`
+	Networks   StringOrStringList `yaml:"networks"`
+
+	// Other
+	Labels          Environment `yaml:"labels"`
+	StopGracePeriod string      `yaml:"stop_grace_period"`
+
+	Deploy struct {
 		Resources struct {
 			Limits struct {
 				Memory string `yaml:"memory"`
+				Cpus   string `yaml:"cpus"`
 			} `yaml:"limits"`
 		} `yaml:"resources"`
 	} `yaml:"deploy"`
 }
 
 func getConfig(path string, explicitProject string) (*Config, error) {
+	projectDir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+
+	// Build the variable environment from .env and the process environment
+	// (the process environment takes precedence).
+	env := composeEnv(projectDir)
+
 	// Load the base compose file into a generic map.
-	baseMap, err := loadYAMLToMap(path)
+	baseMap, err := loadYAMLToMap(path, env)
 	if err != nil {
 		return nil, err
 	}
 
 	// Check for an override file and deep-merge if present.
 	if override := overridePath(path); override != "" {
-		overrideMap, err := loadYAMLToMap(override)
-		if err == nil {
-			baseMap = deepMerge(baseMap, overrideMap).(map[string]interface{})
+		overrideMap, err := loadYAMLToMap(override, env)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", override, err)
 		}
+		baseMap = deepMerge(baseMap, overrideMap).(map[string]interface{})
 	}
 
 	// Decode the merged map into Config.
@@ -74,40 +110,48 @@ func getConfig(path string, explicitProject string) (*Config, error) {
 	if err := yaml.Unmarshal(merged, &config); err != nil {
 		return nil, err
 	}
-
-	projectDir, err := filepath.Abs(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
 	config.ProjectDir = projectDir
 
+	// Project name precedence: explicit flag, COMPOSE_PROJECT_NAME, top-level
+	// name, then the compose file's directory name.
 	project := explicitProject
+	if project == "" {
+		project = os.Getenv("COMPOSE_PROJECT_NAME")
+	}
 	if project == "" {
 		project = config.Name
 	}
 	if project == "" {
 		project = filepath.Base(projectDir)
 	}
-	config.Name = project
+	config.Name = sanitizeProjectName(project)
 
 	for key, service := range config.Services {
 		service.Key = key
 		service.ProjectDir = projectDir
-		service.Name = project + "-" + key
+		if service.ContainerName != "" {
+			service.Name = service.ContainerName
+		} else {
+			service.Name = config.Name + "-" + key
+		}
 	}
 	return &config, nil
 }
 
-// loadYAMLToMap decodes a YAML file into a generic map[string]interface{}.
-func loadYAMLToMap(path string) (map[string]interface{}, error) {
-	fh, err := os.Open(path)
+// loadYAMLToMap reads a YAML file, expands ${VAR} references, and decodes it
+// into a generic map[string]interface{}.
+func loadYAMLToMap(path string, env map[string]string) (map[string]interface{}, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer fh.Close()
+	expanded, err := interpolate(string(data), env)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	var m map[string]interface{}
-	if err := yaml.NewDecoder(fh).Decode(&m); err != nil {
-		return nil, err
+	if err := yaml.Unmarshal([]byte(expanded), &m); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return m, nil
 }
@@ -373,4 +417,227 @@ func profileEnabled(serviceProfiles, activeProfiles []string) bool {
 		}
 	}
 	return false
+}
+
+// composeEnv builds the variable environment used for ${VAR} interpolation:
+// values from .env (in the project directory) overlaid with the process
+// environment.
+func composeEnv(projectDir string) map[string]string {
+	env := map[string]string{}
+	if values, err := parseEnvFileIfExists(filepath.Join(projectDir, ".env")); err == nil {
+		for k, v := range values {
+			env[k] = v
+		}
+	}
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+func parseEnvFileIfExists(path string) (map[string]string, error) {
+	values, err := parseEnvFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return values, err
+}
+
+// parseEnvFile parses a KEY=VALUE file, ignoring blank lines and # comments.
+// It accepts an optional `export ` prefix and matching single or double quotes.
+func parseEnvFile(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		values[key] = unquoteEnvValue(strings.TrimSpace(value))
+	}
+	return values, nil
+}
+
+func unquoteEnvValue(value string) string {
+	if len(value) >= 2 {
+		quote := value[0]
+		if (quote == '\'' || quote == '"') && value[len(value)-1] == quote {
+			inner := value[1 : len(value)-1]
+			if quote == '"' {
+				inner = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t", `\"`, `"`, `\\`, `\`).Replace(inner)
+			}
+			return inner
+		}
+	}
+	// Strip an inline comment that follows whitespace.
+	if idx := strings.Index(value, " #"); idx >= 0 {
+		return strings.TrimSpace(value[:idx])
+	}
+	return value
+}
+
+// interpolate expands ${VAR} and $VAR references using env. It supports the
+// Compose operators `:-`, `-`, `:?`, `?`, `:+`, and `+`, and `$$` escapes.
+func interpolate(input string, env map[string]string) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(input); {
+		if input[i] != '$' {
+			b.WriteByte(input[i])
+			i++
+			continue
+		}
+		if i+1 >= len(input) {
+			b.WriteByte('$')
+			break
+		}
+		switch next := input[i+1]; {
+		case next == '$':
+			b.WriteByte('$')
+			i += 2
+		case next == '{':
+			end := strings.IndexByte(input[i+2:], '}')
+			if end < 0 {
+				b.WriteString(input[i:])
+				i = len(input)
+				continue
+			}
+			expr := input[i+2 : i+2+end]
+			value, err := evalInterpolation(expr, env)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(value)
+			i += 2 + end + 1
+		default:
+			j := i + 1
+			for j < len(input) && isEnvNameChar(input[j], j == i+1) {
+				j++
+			}
+			if j == i+1 {
+				b.WriteByte('$')
+				i++
+				continue
+			}
+			b.WriteString(env[input[i+1:j]])
+			i = j
+		}
+	}
+	return b.String(), nil
+}
+
+func evalInterpolation(expr string, env map[string]string) (string, error) {
+	name, op, arg := splitInterpolationExpr(expr)
+	value, set := env[name]
+	switch op {
+	case ":-":
+		if !set || value == "" {
+			return arg, nil
+		}
+	case "-":
+		if !set {
+			return arg, nil
+		}
+	case ":?", "?":
+		missing := !set || (op == ":?" && value == "")
+		if missing {
+			if arg == "" {
+				return "", fmt.Errorf("required variable %s is missing a value", name)
+			}
+			return "", fmt.Errorf("required variable %s: %s", name, arg)
+		}
+	case ":+":
+		if set && value != "" {
+			return arg, nil
+		}
+		return "", nil
+	case "+":
+		if set {
+			return arg, nil
+		}
+		return "", nil
+	}
+	return value, nil
+}
+
+func splitInterpolationExpr(expr string) (name, op, arg string) {
+	for _, candidate := range []string{":-", ":?", ":+"} {
+		if idx := strings.Index(expr, candidate); idx >= 0 {
+			return expr[:idx], candidate, expr[idx+len(candidate):]
+		}
+	}
+	for _, candidate := range []string{"-", "?", "+"} {
+		if idx := strings.Index(expr, candidate); idx >= 0 {
+			return expr[:idx], candidate, expr[idx+1:]
+		}
+	}
+	return expr, "", ""
+}
+
+func isEnvNameChar(c byte, first bool) bool {
+	if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		return true
+	}
+	return !first && c >= '0' && c <= '9'
+}
+
+// sanitizeProjectName lowercases a project name and replaces characters that
+// are not valid in container names.
+func sanitizeProjectName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	result := strings.Trim(b.String(), "-")
+	if result == "" {
+		return "default"
+	}
+	return result
+}
+
+// Warnings reports compose fields that are parsed but cannot be honored by the
+// container runtime, so users are not surprised when they are ignored.
+func (c *Config) Warnings() []string {
+	keys := make([]string, 0, len(c.Services))
+	for key := range c.Services {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var warnings []string
+	for _, key := range keys {
+		svc := c.Services[key]
+		if svc.Restart != "" {
+			warnings = append(warnings, fmt.Sprintf("service %s: restart policy %q is not supported by the container runtime and will be ignored", key, svc.Restart))
+		}
+		if svc.Hostname != "" {
+			warnings = append(warnings, fmt.Sprintf("service %s: hostname is not supported by the container runtime and will be ignored", key))
+		}
+		if svc.Privileged {
+			warnings = append(warnings, fmt.Sprintf("service %s: privileged mode is not supported by the container runtime and will be ignored", key))
+		}
+		if len(svc.ExtraHosts) > 0 {
+			warnings = append(warnings, fmt.Sprintf("service %s: extra_hosts is not supported by the container runtime and will be ignored", key))
+		}
+	}
+	return warnings
 }

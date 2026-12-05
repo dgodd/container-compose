@@ -196,6 +196,7 @@ func TestServicesByProfile(t *testing.T) {
 }
 
 func TestGetConfigNamesAndMerge(t *testing.T) {
+	t.Setenv("COMPOSE_PROJECT_NAME", "")
 	dir := t.TempDir()
 	base := filepath.Join(dir, "docker-compose.yml")
 	baseYAML := `name: myproj
@@ -241,5 +242,139 @@ services:
 	}
 	if config.Name != "explicit" || config.Services["web"].Name != "explicit-web" {
 		t.Fatalf("explicit project name not applied: %q / %q", config.Name, config.Services["web"].Name)
+	}
+}
+
+func TestInterpolate(t *testing.T) {
+	env := map[string]string{"FOO": "bar", "EMPTY": ""}
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"plain", "plain"},
+		{"$FOO", "bar"},
+		{"${FOO}", "bar"},
+		{"${MISSING:-default}", "default"},
+		{"${FOO:-default}", "bar"},
+		{"${EMPTY:-default}", "default"},
+		{"${EMPTY-default}", ""},
+		{"${MISSING-default}", "default"},
+		{"${FOO:+alt}", "alt"},
+		{"${EMPTY:+alt}", ""},
+		{"${MISSING:+alt}", ""},
+		{"${EMPTY+alt}", "alt"},
+		{"$$FOO", "$FOO"},
+		{"a$$b", "a$b"},
+		{"${FOO}-${FOO}", "bar-bar"},
+		{"$FOO_suffix", ""}, // _ is part of the name, so FOO_suffix is unset
+	}
+	for _, tc := range cases {
+		got, err := interpolate(tc.input, env)
+		if err != nil {
+			t.Errorf("interpolate(%q): %v", tc.input, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("interpolate(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	if _, err := interpolate("${MISSING:?need it}", env); err == nil {
+		t.Fatal("expected an error for a required missing variable")
+	}
+}
+
+func TestParseEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	content := `# comment
+
+A=1
+export B=two words
+C="quoted # not comment"
+D='single'
+E=value # trailing
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	values, err := parseEnvFile(path)
+	if err != nil {
+		t.Fatalf("parseEnvFile: %v", err)
+	}
+	want := map[string]string{
+		"A": "1",
+		"B": "two words",
+		"C": "quoted # not comment",
+		"D": "single",
+		"E": "value",
+	}
+	if !reflect.DeepEqual(values, want) {
+		t.Fatalf("got %v, want %v", values, want)
+	}
+}
+
+func TestGetConfigInterpolationDotenvAndContainerName(t *testing.T) {
+	t.Setenv("COMPOSE_PROJECT_NAME", "")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("TAG=1.2\nPASSWORD=secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(dir, "docker-compose.yml")
+	body := `services:
+  web:
+    container_name: custom-web
+    image: nginx:${TAG}
+    environment:
+      - PASSWORD=${PASSWORD}
+`
+	if err := os.WriteFile(base, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config, err := getConfig(base, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	web := config.Services["web"]
+	if web.Image != "nginx:1.2" {
+		t.Fatalf("image not interpolated: %q", web.Image)
+	}
+	if !reflect.DeepEqual(web.Environment, Environment{"PASSWORD=secret"}) {
+		t.Fatalf("environment not interpolated: %v", web.Environment)
+	}
+	if web.Name != "custom-web" {
+		t.Fatalf("container_name not honored: %q", web.Name)
+	}
+}
+
+func TestGetConfigProjectFromEnv(t *testing.T) {
+	t.Setenv("COMPOSE_PROJECT_NAME", "Env Proj")
+	dir := t.TempDir()
+	base := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(base, []byte("services:\n  web:\n    image: nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config, err := getConfig(base, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	if config.Name != "env-proj" {
+		t.Fatalf("project name = %q, want env-proj", config.Name)
+	}
+}
+
+func TestSanitizeProjectName(t *testing.T) {
+	cases := map[string]string{
+		"My Project":   "my-project",
+		"Already_ok-1": "already_ok-1",
+		"---":          "default",
+		"":             "default",
+		"UPPER":        "upper",
+		"a/b":          "a-b",
+	}
+	for input, want := range cases {
+		if got := sanitizeProjectName(input); got != want {
+			t.Errorf("sanitizeProjectName(%q) = %q, want %q", input, got, want)
+		}
 	}
 }

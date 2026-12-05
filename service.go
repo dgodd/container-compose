@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Network is a network attachment reported by `container inspect`.
@@ -55,6 +58,12 @@ func (s *Service) RunArgs(detach bool, extra []string) ([]string, error) {
 	args := []string{"run", "--name", s.Name, "--rm"}
 	if detach {
 		args = append(args, "--detach")
+	} else {
+		// Attached runs should keep stdin open for interactive commands.
+		args = append(args, "-i")
+		if isTerminal(os.Stdin) {
+			args = append(args, "-t")
+		}
 	}
 	if s.Platform != "" {
 		args = append(args, "--platform", s.Platform)
@@ -65,11 +74,48 @@ func (s *Service) RunArgs(detach bool, extra []string) ([]string, error) {
 	if s.Deploy.Resources.Limits.Memory != "" {
 		args = append(args, "--memory", s.Deploy.Resources.Limits.Memory)
 	}
+	if cpus := s.Deploy.Resources.Limits.Cpus; cpus != "" {
+		args = append(args, "--cpus", cpus)
+	}
+	if s.User != "" {
+		args = append(args, "--user", s.User)
+	}
+	if s.Init {
+		args = append(args, "--init")
+	}
+	if s.ReadOnly {
+		args = append(args, "--read-only")
+	}
+	if s.ShmSize != "" {
+		args = append(args, "--shm-size", s.ShmSize)
+	}
+	for _, capability := range s.CapAdd {
+		args = append(args, "--cap-add", capability)
+	}
+	for _, capability := range s.CapDrop {
+		args = append(args, "--cap-drop", capability)
+	}
+	for _, tmpfs := range s.Tmpfs {
+		args = append(args, "--tmpfs", tmpfs)
+	}
+	for _, dns := range s.DNS {
+		args = append(args, "--dns", dns)
+	}
+	for _, network := range s.Networks {
+		args = append(args, "--network", network)
+	}
+	for _, label := range s.Labels {
+		args = append(args, "--label", label)
+	}
 	for _, port := range s.Ports {
 		args = append(args, "-p", port)
 	}
-	for _, env := range s.Environment {
-		args = append(args, "--env", env)
+	env, err := s.EnvVars()
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range env {
+		args = append(args, "--env", entry)
 	}
 	mounts, err := s.mountArgs()
 	if err != nil {
@@ -103,7 +149,12 @@ func (s *Service) Start(r Runner, detach bool, extra []string) error {
 
 // Stop stops the service container.
 func (s *Service) Stop(r Runner) error {
-	return r.Run("stop", s.Name)
+	args := []string{"stop"}
+	if seconds, ok := graceSeconds(s.StopGracePeriod); ok {
+		args = append(args, "--time", seconds)
+	}
+	args = append(args, s.Name)
+	return r.Run(args...)
 }
 
 // StartExisting starts an already-created, stopped container.
@@ -122,6 +173,89 @@ func (s *Service) Logs(r Runner, follow bool, tail int) error {
 	}
 	args = append(args, s.Name)
 	return r.Run(args...)
+}
+
+// EnvVars resolves the service environment from env_file entries overridden by
+// inline environment values. Bare entries (e.g. `- KEY`) are passed through so
+// the runtime inherits them from the host.
+func (s *Service) EnvVars() ([]string, error) {
+	type entry struct {
+		value string
+		bare  bool
+	}
+	entries := map[string]entry{}
+	var order []string
+	put := func(key, value string, bare bool) {
+		if _, ok := entries[key]; !ok {
+			order = append(order, key)
+		}
+		entries[key] = entry{value: value, bare: bare}
+	}
+
+	for _, envFile := range s.EnvFile {
+		path := envFile
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(s.ProjectDir, path)
+		}
+		values, err := parseEnvFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("env_file %s: %w", envFile, err)
+		}
+		keys := make([]string, 0, len(values))
+		for key := range values {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			put(key, values[key], false)
+		}
+	}
+
+	for _, item := range s.Environment {
+		key, value, ok := strings.Cut(item, "=")
+		if !ok {
+			put(item, "", true)
+			continue
+		}
+		put(key, value, false)
+	}
+
+	result := make([]string, 0, len(order))
+	for _, key := range order {
+		e := entries[key]
+		if e.bare {
+			result = append(result, key)
+		} else {
+			result = append(result, key+"="+e.value)
+		}
+	}
+	return result, nil
+}
+
+func graceSeconds(period string) (string, bool) {
+	period = strings.TrimSpace(period)
+	if period == "" {
+		return "", false
+	}
+	if duration, err := time.ParseDuration(period); err == nil {
+		seconds := int(duration.Seconds())
+		if seconds < 0 {
+			seconds = 0
+		}
+		return strconv.Itoa(seconds), true
+	}
+	if seconds, err := strconv.Atoi(period); err == nil && seconds >= 0 {
+		return strconv.Itoa(seconds), true
+	}
+	return "", false
+}
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 // mountArgs translates compose volume specs into `--mount` arguments.

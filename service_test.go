@@ -171,3 +171,96 @@ func TestRunArgsDetachFlag(t *testing.T) {
 		t.Fatalf("unexpected args: %v", args)
 	}
 }
+
+func TestEnvVarsEnvFileAndOverride(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "extra.env"), []byte("A=fromfile\nB=2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		ProjectDir:  dir,
+		EnvFile:     StringOrStringList{"extra.env"},
+		Environment: Environment{"A=inline", "C=3", "HOSTONLY"},
+	}
+	got, err := service.EnvVars()
+	if err != nil {
+		t.Fatalf("EnvVars: %v", err)
+	}
+	want := []string{"A=inline", "B=2", "C=3", "HOSTONLY"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestEnvVarsMissingEnvFile(t *testing.T) {
+	service := &Service{
+		ProjectDir: t.TempDir(),
+		EnvFile:    StringOrStringList{"missing.env"},
+	}
+	if _, err := service.EnvVars(); err == nil {
+		t.Fatal("expected an error for a missing env_file")
+	}
+}
+
+func TestRunArgsExtraFields(t *testing.T) {
+	service := &Service{
+		Name:     "proj-web",
+		Image:    "nginx:1",
+		User:     "1000",
+		Init:     true,
+		ReadOnly: true,
+		ShmSize:  "64M",
+		Labels:   Environment{"tier=web"},
+		CapAdd:   StringOrStringList{"NET_ADMIN"},
+		CapDrop:  StringOrStringList{"MKNOD"},
+		Tmpfs:    StringOrStringList{"/tmp"},
+		DNS:      StringOrStringList{"1.1.1.1"},
+		Networks: StringOrStringList{"backend"},
+	}
+	service.Deploy.Resources.Limits.Cpus = "0.5"
+
+	args, err := service.RunArgs(true, nil)
+	if err != nil {
+		t.Fatalf("RunArgs: %v", err)
+	}
+	for _, want := range [][]string{
+		{"--user", "1000"},
+		{"--init"},
+		{"--read-only"},
+		{"--shm-size", "64M"},
+		{"--label", "tier=web"},
+		{"--cap-add", "NET_ADMIN"},
+		{"--cap-drop", "MKNOD"},
+		{"--tmpfs", "/tmp"},
+		{"--dns", "1.1.1.1"},
+		{"--network", "backend"},
+		{"--cpus", "0.5"},
+	} {
+		if !hasSubsequence(args, want) {
+			t.Errorf("args %v missing subsequence %v", args, want)
+		}
+	}
+}
+
+func TestStopGracePeriod(t *testing.T) {
+	cases := []struct {
+		period string
+		want   []string
+	}{
+		{"10s", []string{"stop", "--time", "10", "proj-db"}},
+		{"1m", []string{"stop", "--time", "60", "proj-db"}},
+		{"7", []string{"stop", "--time", "7", "proj-db"}},
+		{"nonsense", []string{"stop", "proj-db"}},
+		{"", []string{"stop", "proj-db"}},
+	}
+	for _, tc := range cases {
+		r := &fakeRunner{}
+		service := &Service{Name: "proj-db", StopGracePeriod: tc.period}
+		if err := service.Stop(r); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if len(r.runCalls) != 1 || !reflect.DeepEqual(r.runCalls[0], tc.want) {
+			t.Errorf("period %q: got %v, want %v", tc.period, r.runCalls, tc.want)
+		}
+	}
+}

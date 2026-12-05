@@ -13,12 +13,13 @@ import (
 var Version = "dev"
 
 type globalOptions struct {
-	File     string
-	Profiles []string
-	Help     bool
-	Version  bool
-	Command  string
-	Args     []string
+	File        string
+	ProjectName string
+	Profiles    []string
+	Help        bool
+	Version     bool
+	Command     string
+	Args        []string
 }
 
 // parseArgs parses global options that appear before the command. Everything
@@ -51,6 +52,15 @@ func parseArgs(args []string) (globalOptions, error) {
 			i += 2
 		case strings.HasPrefix(arg, "--file="):
 			opts.File = strings.TrimPrefix(arg, "--file=")
+			i++
+		case arg == "-p" || arg == "--project-name":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("%s requires a value", arg)
+			}
+			opts.ProjectName = args[i+1]
+			i += 2
+		case strings.HasPrefix(arg, "--project-name="):
+			opts.ProjectName = strings.TrimPrefix(arg, "--project-name=")
 			i++
 		case arg == "--profile":
 			if i+1 >= len(args) {
@@ -240,10 +250,11 @@ func printUsage() {
 A lightweight Docker Compose alternative for Apple's container runtime.
 
 Options:
-  -f, --file <file>   Path to docker-compose.yml (default: docker-compose.yml)
-  --profile <name>    Activate a profile (can be specified multiple times)
-  -h, --help          Show this help message and exit
-  -v, --version       Show version information and exit
+  -f, --file <file>        Path to docker-compose.yml (default: docker-compose.yml)
+  -p, --project-name <name>  Project name (default: compose file dir)
+  --profile <name>         Activate a profile (can be specified multiple times)
+  -h, --help               Show this help message and exit
+  -v, --version            Show version information and exit
 
 Commands:
   start [services...]  Start services (creates containers if needed).
@@ -276,10 +287,13 @@ func run(args []string, r Runner) int {
 		return 1
 	}
 
-	config, err := getConfig(opts.File, "")
+	config, err := getConfig(opts.File, opts.ProjectName)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	for _, warning := range config.Warnings() {
+		log.Println("WARNING:", warning)
 	}
 	if err := ensureRuntime(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
