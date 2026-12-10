@@ -56,8 +56,8 @@ type Service struct {
 	Workdir       string             `yaml:"working_dir"`
 	Environment   Environment        `yaml:"environment"`
 	EnvFile       StringOrStringList `yaml:"env_file"`
-	Command       StringOrStringList `yaml:"command"`
-	Entrypoint    StringOrStringList `yaml:"entrypoint"`
+	Command       ShellCommand       `yaml:"command"`
+	Entrypoint    ShellCommand       `yaml:"entrypoint"`
 	DependsOn     DependsOn          `yaml:"depends_on"`
 	Volumes       []string           `yaml:"volumes"`
 	Profiles      []string           `yaml:"profiles"`
@@ -313,6 +313,80 @@ func deepMerge(dst, src interface{}) interface{} {
 // Environment is a list of KEY=VALUE entries, populated from either the array
 // or the mapping form of a compose field.
 type Environment []string
+
+// ShellCommand is a `command` or `entrypoint`: an exec-form array is used
+// as-is, and a string is split into words with shell quoting rules, as
+// Docker Compose does.
+type ShellCommand []string
+
+func (c *ShellCommand) UnmarshalYAML(value *yaml.Node) error {
+	var single string
+	if err := value.Decode(&single); err == nil {
+		words, err := shellSplit(single)
+		if err != nil {
+			return err
+		}
+		*c = words
+		return nil
+	}
+	var list []string
+	if err := value.Decode(&list); err != nil {
+		return fmt.Errorf("expected a string or array of strings")
+	}
+	*c = list
+	return nil
+}
+
+// shellSplit splits s into words like a POSIX shell, honouring single
+// quotes, double quotes, and backslash escapes. It does no expansion.
+func shellSplit(s string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'':
+			end := strings.IndexByte(s[i+1:], '\'')
+			if end < 0 {
+				return nil, fmt.Errorf("unterminated single quote in %q", s)
+			}
+			word.WriteString(s[i+1 : i+1+end])
+			i += end + 1
+			inWord = true
+		case c == '"':
+			i++
+			for ; i < len(s) && s[i] != '"'; i++ {
+				// Inside double quotes a backslash only escapes these.
+				if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("\"\\$`", s[i+1]) >= 0 {
+					i++
+				}
+				word.WriteByte(s[i])
+			}
+			if i >= len(s) {
+				return nil, fmt.Errorf("unterminated double quote in %q", s)
+			}
+			inWord = true
+		case c == '\\' && i+1 < len(s):
+			i++
+			word.WriteByte(s[i])
+			inWord = true
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+				inWord = false
+			}
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words, nil
+}
 
 // StringOrStringList accepts a YAML string, an array of strings, or a mapping
 // (whose keys are used). Mappings are particularly handy for fields such as

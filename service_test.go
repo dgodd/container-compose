@@ -125,8 +125,8 @@ func TestRunArgs(t *testing.T) {
 		Environment: Environment{
 			"A=1",
 		},
-		Entrypoint: StringOrStringList{"/bin/sh", "-c"},
-		Command:    StringOrStringList{"echo", "hi"},
+		Entrypoint: ShellCommand{"/bin/sh", "-c"},
+		Command:    ShellCommand{"echo", "hi"},
 		Volumes:    []string{"./data:/data", "dbdata:/var/lib"},
 	}
 	service.Deploy.Resources.Limits.Memory = "2G"
@@ -429,5 +429,66 @@ func TestNeedsRecreate(t *testing.T) {
 	data.Configuration.Image.Reference = "nginx:2"
 	if changed, reason, _ := service.NeedsRecreate(data); !changed || reason != "image changed" {
 		t.Fatalf("expected image change (changed=%v reason=%q)", changed, reason)
+	}
+}
+
+// TestRunArgsPutsLabelsBeforeImage guards against tracking labels being passed
+// to the container's process: the runtime forwards everything after the image.
+func TestRunArgsPutsLabelsBeforeImage(t *testing.T) {
+	service := &Service{Key: "web", Name: "proj-web", Project: "proj", Image: "nginx:1", Command: ShellCommand{"echo", "hi"}}
+
+	args, err := service.RunArgs(RunOptions{Detach: true})
+	if err != nil {
+		t.Fatalf("RunArgs: %v", err)
+	}
+	if got := args[len(args)-3:]; !reflect.DeepEqual(got, []string{"nginx:1", "echo", "hi"}) {
+		t.Fatalf("args end with %q, want image then command: %v", got, args)
+	}
+	if trackingLabel(args[:len(args)-3], labelConfigHash) == "" {
+		t.Fatalf("tracking labels missing before the image: %v", args)
+	}
+}
+
+// TestMountArgsSkipsFileCoveredByDirectoryMount covers a git worktree, where
+// `.git` is a file the runtime cannot bind-mount but `./:/app` already exposes.
+func TestMountArgsSkipsFileCoveredByDirectoryMount(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, ".git"), []byte("gitdir: /elsewhere\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{ProjectDir: base, Volumes: []string{"./:/app", ".git/:/app/.git"}}
+
+	args, err := service.mountArgs()
+	if err != nil {
+		t.Fatalf("mountArgs: %v", err)
+	}
+	want := []string{"--mount", "type=bind,source=" + base + ",target=/app"}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("mountArgs = %v, want %v", args, want)
+	}
+}
+
+func TestMountArgsKeepsFileMountsNotCovered(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, "config"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := [][]string{
+		{"./config:/etc/config"},                  // no directory mount
+		{"./:/app", "./config:/etc/config"},       // directory mounted elsewhere
+		{"./:/app:ro", "./config:/app/config"},    // covering mount is read-only
+		{"/tmp:/tmp", "./config:/app/config"},     // directory does not contain the file
+		{"./:/app", "./missing:/app/missing"},     // source does not exist
+		{"dbdata:/data", "./config:/data/config"}, // named volume, not a bind
+	}
+	for _, volumes := range cases {
+		service := &Service{ProjectDir: base, Volumes: volumes}
+		args, err := service.mountArgs()
+		if err != nil {
+			t.Fatalf("mountArgs(%v): %v", volumes, err)
+		}
+		if len(args) != 2*len(volumes) {
+			t.Errorf("mountArgs(%v) = %v, want every volume mounted", volumes, args)
+		}
 	}
 }

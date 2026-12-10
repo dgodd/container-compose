@@ -457,3 +457,44 @@ volumes:
 		t.Errorf("VolumeName(undeclared) = %q, want undeclared", got)
 	}
 }
+
+func TestShellCommandSplitsStrings(t *testing.T) {
+	path := writeCompose(t, `services:
+  lint:
+    image: yamllint:1
+    command: '-f colored .'
+  sh:
+    image: alpine:3
+    entrypoint: /bin/sh -c
+    command: "echo 'two words' \"double \\\"quoted\\\"\" back\\ slash"
+  exec:
+    image: alpine:3
+    command: ["echo", "a b"]
+`)
+	config, err := getConfig(path, "")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	cases := []struct {
+		got, want []string
+	}{
+		{config.Services["lint"].Command, []string{"-f", "colored", "."}},
+		{config.Services["sh"].Entrypoint, []string{"/bin/sh", "-c"}},
+		{config.Services["sh"].Command, []string{"echo", "two words", `double "quoted"`, "back slash"}},
+		{config.Services["exec"].Command, []string{"echo", "a b"}},
+	}
+	for _, tc := range cases {
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("got %q, want %q", tc.got, tc.want)
+		}
+	}
+}
+
+func TestShellCommandRejectsUnterminatedQuotes(t *testing.T) {
+	for _, command := range []string{`"echo 'hi"`, `'echo "hi'`} {
+		path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n    command: "+command+"\n")
+		if _, err := getConfig(path, ""); err == nil || !strings.Contains(err.Error(), "unterminated") {
+			t.Errorf("command %s: err = %v, want unterminated quote error", command, err)
+		}
+	}
+}

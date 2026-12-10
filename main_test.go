@@ -409,3 +409,49 @@ func TestDownRemovesManagedResources(t *testing.T) {
 		t.Fatalf("expected network and volume deletion, got %v", r.runCalls)
 	}
 }
+
+// TestRunAcceptsDockerComposeOptions covers `run --rm -v SRC:DST <service>`,
+// which scripts written for `docker compose run` pass.
+func TestRunAcceptsDockerComposeOptions(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n    volumes:\n      - ./:/app\n")
+	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
+		return []byte(`{"status":"running"}`), nil
+	}}
+
+	code := run([]string{"-f", path, "run", "--rm", "-v", "/srv/a:/a", "--volume", "/srv/b:/b:ro", "--volume=/srv/c:/c", "web", "echo"}, r)
+	if code != 0 {
+		t.Fatalf("run exit = %d, want 0", code)
+	}
+	if len(r.runStderrCalls) != 1 {
+		t.Fatalf("expected 1 run call, got %d: %v", len(r.runStderrCalls), r.runStderrCalls)
+	}
+	args := r.runStderrCalls[0]
+	for _, want := range [][]string{
+		{"--mount", "type=bind,source=" + filepath.Dir(path) + ",target=/app"},
+		{"--mount", "type=bind,source=/srv/a,target=/a"},
+		{"--mount", "type=bind,source=/srv/b,target=/b,readonly"},
+		{"--mount", "type=bind,source=/srv/c,target=/c"},
+		{"nginx:1", "echo"},
+	} {
+		if !hasSubsequence(args, want) {
+			t.Errorf("run args %v missing %v", args, want)
+		}
+	}
+}
+
+func TestRunRejectsBadOptions(t *testing.T) {
+	path := writeCompose(t, "services:\n  web:\n    image: nginx:1\n")
+	for _, args := range [][]string{
+		{"run", "--detach", "web"},
+		{"run", "-v"},
+		{"run", "--rm"},
+	} {
+		r := &fakeRunner{}
+		if code := run(append([]string{"-f", path}, args...), r); code != 1 {
+			t.Errorf("%v: exit = %d, want 1", args, code)
+		}
+		if len(r.runStderrCalls) != 0 {
+			t.Errorf("%v: unexpected container run %v", args, r.runStderrCalls)
+		}
+	}
+}

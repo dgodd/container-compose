@@ -660,9 +660,38 @@ func cmdLogs(config *Config, r Runner, profiles, names []string, follow bool, ta
 	return 0
 }
 
+// parseRunArgs splits `run` arguments into extra volumes and the service and
+// command that follow them. `--rm` is accepted for Docker Compose
+// compatibility: one-off containers are always removed.
+func parseRunArgs(args []string) (volumes, rest []string, err error) {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		arg := args[0]
+		args = args[1:]
+		switch {
+		case arg == "--rm":
+		case arg == "-v" || arg == "--volume":
+			if len(args) == 0 {
+				return nil, nil, fmt.Errorf("%s requires a value", arg)
+			}
+			volumes = append(volumes, args[0])
+			args = args[1:]
+		case strings.HasPrefix(arg, "--volume="):
+			volumes = append(volumes, strings.TrimPrefix(arg, "--volume="))
+		default:
+			return nil, nil, fmt.Errorf("unknown run option: %s", arg)
+		}
+	}
+	return volumes, args, nil
+}
+
 func cmdRun(config *Config, r Runner, args []string) int {
+	volumes, args, err := parseRunArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: container-compose run <service> [args]")
+		fmt.Fprintln(os.Stderr, "Usage: container-compose run [--rm] [-v SRC:DST[:ro]]... <service> [args]")
 		return 1
 	}
 	service, ok := config.Services[args[0]]
@@ -686,6 +715,7 @@ func cmdRun(config *Config, r Runner, args []string) int {
 	// clobber the service's long-lived container.
 	oneOff := *service
 	oneOff.Name = fmt.Sprintf("%s-run-%d", service.Name, os.Getpid())
+	oneOff.Volumes = append(append([]string(nil), service.Volumes...), volumes...)
 	log.Printf("Running service %s\n", service.Name)
 	if err := oneOff.Start(r, RunOptions{Detach: false, OneOff: true, Extra: args[1:]}); err != nil {
 		log.Println("ERROR:", err)
@@ -726,7 +756,7 @@ Commands:
   status, ps, ls [-a]  Show service status as a table (-a includes orphans)
   logs [services...]   Print or stream logs (-f to follow, -n N for tail)
   exec <service> <cmd> Run a command in a running service container
-  run <service> [cmd]  Run a one-off command for a service (attached)
+  run [--rm] [-v SRC:DST] <service> [cmd]  Run a one-off command for a service (attached)
   pull [services...]   Pull service images
   login [services...]  Log in to the registries used by service images
   config               Print the resolved configuration and exit
