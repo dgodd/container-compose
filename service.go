@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -81,29 +82,31 @@ const (
 
 // RunArgs builds the full `container run` argument list, including tracking
 // labels. The config hash is computed from the runtime arguments *before* the
-// tracking labels are appended, so it reflects only the desired configuration.
+// tracking labels are added, so it reflects only the desired configuration.
+// The labels go before the image: the runtime passes everything after the
+// image to the container's process.
 func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
-	args, err := s.buildRunArgs(opts)
+	options, positional, err := s.buildRunArgs(opts)
 	if err != nil {
 		return nil, err
 	}
-	hash := configHash(args)
-	args = append(args,
+	hash := configHash(append(append([]string(nil), options...), positional...))
+	args := append(options,
 		"--label", labelProject+"="+s.Project,
 		"--label", labelService+"="+s.Key,
 		"--label", labelConfigHash+"="+hash,
 	)
-	return args, nil
+	return append(args, positional...), nil
 }
 
 // DesiredConfigHash returns the hash of the arguments that would create the
 // service's long-lived container.
 func (s *Service) DesiredConfigHash() (string, error) {
-	args, err := s.buildRunArgs(RunOptions{Detach: true})
+	options, positional, err := s.buildRunArgs(RunOptions{Detach: true})
 	if err != nil {
 		return "", err
 	}
-	return configHash(args), nil
+	return configHash(append(options, positional...)), nil
 }
 
 func configHash(args []string) string {
@@ -131,8 +134,9 @@ func (s *Service) NeedsRecreate(data *InspectData) (bool, string, error) {
 	return false, "", nil
 }
 
-// buildRunArgs builds the runtime arguments without tracking labels.
-func (s *Service) buildRunArgs(opts RunOptions) ([]string, error) {
+// buildRunArgs builds the runtime arguments without tracking labels, split
+// into the `container run` options and the positional image and command.
+func (s *Service) buildRunArgs(opts RunOptions) (options, positional []string, err error) {
 	args := []string{"run", "--name", s.Name}
 	if opts.OneOff {
 		args = append(args, "--rm")
@@ -196,30 +200,27 @@ func (s *Service) buildRunArgs(opts RunOptions) ([]string, error) {
 	}
 	env, err := s.EnvVars()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, entry := range env {
 		args = append(args, "--env", entry)
 	}
 	mounts, err := s.mountArgs()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args = append(args, mounts...)
 
 	// The runtime accepts a single entrypoint executable; any remaining
 	// entrypoint elements become leading arguments (exec form).
-	var leading []string
+	positional = []string{s.Image}
 	if len(s.Entrypoint) > 0 {
 		args = append(args, "--entrypoint", s.Entrypoint[0])
-		leading = append(leading, s.Entrypoint[1:]...)
+		positional = append(positional, s.Entrypoint[1:]...)
 	}
-
-	args = append(args, s.Image)
-	args = append(args, leading...)
-	args = append(args, s.Command...)
-	args = append(args, opts.Extra...)
-	return args, nil
+	positional = append(positional, s.Command...)
+	positional = append(positional, opts.Extra...)
+	return args, positional, nil
 }
 
 // Start creates and starts the service container using `container run`,
@@ -415,51 +416,121 @@ func isTerminal(f *os.File) bool {
 
 // mountArgs translates compose volume specs into `--mount` arguments.
 func (s *Service) mountArgs() ([]string, error) {
-	var args []string
+	mounts := make([]volumeMount, 0, len(s.Volumes))
 	for _, volume := range s.Volumes {
-		mount, err := translateVolume(volume, s.ProjectDir)
+		mount, err := parseVolume(volume, s.ProjectDir)
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, "--mount", mount)
+		mounts = append(mounts, mount)
+	}
+	var args []string
+	for _, mount := range mounts {
+		if coveredFileMount(mount, mounts) {
+			continue
+		}
+		args = append(args, "--mount", mount.String())
 	}
 	return args, nil
+}
+
+// volumeMount is a parsed compose short-syntax volume.
+type volumeMount struct {
+	Bind     bool
+	Source   string // absolute host path for binds; volume name otherwise
+	Target   string
+	ReadOnly bool
+}
+
+func (m volumeMount) String() string {
+	kind := "volume"
+	if m.Bind {
+		kind = "bind"
+	}
+	out := "type=" + kind
+	if m.Source != "" {
+		out += ",source=" + m.Source
+	}
+	out += ",target=" + m.Target
+	if m.ReadOnly {
+		out += ",readonly"
+	}
+	return out
 }
 
 // translateVolume converts a compose short-syntax volume into the runtime's
 // `--mount` format. Named volumes are preserved; relative bind-mount sources
 // are resolved against baseDir.
 func translateVolume(spec, baseDir string) (string, error) {
+	mount, err := parseVolume(spec, baseDir)
+	if err != nil {
+		return "", err
+	}
+	return mount.String(), nil
+}
+
+func parseVolume(spec, baseDir string) (volumeMount, error) {
 	parts := strings.Split(spec, ":")
 	var source, target, mode string
 	switch len(parts) {
 	case 1:
 		// Anonymous volume: container path only.
-		return "type=volume,target=" + strings.TrimSpace(parts[0]), nil
+		return volumeMount{Target: strings.TrimSpace(parts[0])}, nil
 	case 2:
 		source, target = parts[0], parts[1]
 	default:
 		source, target = parts[0], parts[1]
 		mode = strings.Join(parts[2:], ":")
 	}
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return "", fmt.Errorf("invalid volume %q: missing container target", spec)
+	mount := volumeMount{Target: strings.TrimSpace(target)}
+	if mount.Target == "" {
+		return volumeMount{}, fmt.Errorf("invalid volume %q: missing container target", spec)
 	}
-	readonly := ""
 	for _, opt := range strings.Split(mode, ",") {
 		if strings.TrimSpace(opt) == "ro" {
-			readonly = ",readonly"
+			mount.ReadOnly = true
 		}
 	}
-	if isBindSource(source) {
-		abs, err := resolveHostPath(source, baseDir)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("type=bind,source=%s,target=%s%s", abs, target, readonly), nil
+	if !isBindSource(source) {
+		mount.Source = strings.TrimSpace(source)
+		return mount, nil
 	}
-	return fmt.Sprintf("type=volume,source=%s,target=%s%s", strings.TrimSpace(source), target, readonly), nil
+	abs, err := resolveHostPath(source, baseDir)
+	if err != nil {
+		return volumeMount{}, err
+	}
+	mount.Bind = true
+	mount.Source = abs
+	return mount, nil
+}
+
+// coveredFileMount reports whether mount binds a regular file that another
+// bind mount already exposes at the same container path. The runtime can only
+// bind-mount directories, so such a mount would fail; skipping it gives the
+// container the same file. This happens with `.git/:/app/.git` alongside
+// `./:/app` in a git worktree, where `.git` is a file.
+func coveredFileMount(mount volumeMount, all []volumeMount) bool {
+	if !mount.Bind {
+		return false
+	}
+	info, err := os.Stat(mount.Source)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	for _, other := range all {
+		if !other.Bind || other == mount {
+			continue
+		}
+		rel, err := filepath.Rel(other.Source, mount.Source)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if path.Join(other.Target, filepath.ToSlash(rel)) == path.Clean(mount.Target) &&
+			(other.ReadOnly == mount.ReadOnly || !other.ReadOnly) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBindSource reports whether a volume source refers to a host path rather

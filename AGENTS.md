@@ -65,7 +65,9 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 ## Runtime mapping notes
 
 - Platforms pass through as `--platform linux/amd64` (the runtime supports `--os`/`--arch` too).
-- Volumes are translated to `--mount type=bind|volume,...`; `:ro` becomes `readonly`.
+- Volumes are translated to `--mount type=bind|volume,...`; `:ro` becomes `readonly`. The runtime can only bind-mount directories, so a bind of a regular file that another bind mount already exposes at the same container path is skipped (e.g. `.git/:/app/.git` beside `./:/app` in a git worktree, where `.git` is a file).
+- The runtime passes everything after the image to the container's process, so every option, including the tracking labels, must come before the image. `buildRunArgs` returns options and positional arguments separately for this.
+- String `command`/`entrypoint` values are split with shell quoting rules (`ShellCommand`), as Docker Compose does; lists are used as-is.
 - `stop_grace_period` maps to `stop --time <seconds>`.
 - `pull_policy` (`always`/`never`/`missing`) is enforced by `EnsureImage` before `container run`.
 - Top-level `networks`/`volumes` are created on `up`/`start` (`container network|volume create`) when missing and labeled with the project; `down` removes labeled project networks, and `down -v` removes labeled volumes. External/named resources are not removed.
@@ -83,7 +85,7 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - **`status` / `ps` / `ls`** — Print a table from `container inspect`; `-a` adds project containers (including orphans) from `container list`. Exits non-zero if any selected service is not running.
 - **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n N` tails.
 - **`exec <service> <cmd>`** — `container exec`, with `-i` and `-t` when attached to a TTY.
-- **`run <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`.
+- **`run [--rm] [-v SRC:DST]... <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`. `-v`/`--volume` adds mounts; `--rm` is accepted and ignored for Docker Compose compatibility.
 - **`pull`** — `container image pull`, honoring platform.
 - **`login`** — Log in to each distinct registry used by the selected services (ECR via AWS CLI; others via env vars or prompt), then retry a failed `run` once.
 - **`config`** — Print resolved YAML via `Config.PrintableYAML`; does not touch the runtime.
