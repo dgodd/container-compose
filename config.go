@@ -755,9 +755,9 @@ func (c *Config) Warnings() []string {
 		if len(svc.ExtraHosts) > 0 {
 			warnings = append(warnings, fmt.Sprintf("service %s: extra_hosts is not supported by the container runtime and will be ignored", key))
 		}
-		for _, dep := range svc.DependsOn {
-			if dep.Condition == conditionCompleted {
-				warnings = append(warnings, fmt.Sprintf("service %s: depends_on %s condition %q is treated as service_started", key, dep.Service, dep.Condition))
+		for _, volume := range svc.Volumes {
+			if len(volume.Ignored) > 0 {
+				warnings = append(warnings, fmt.Sprintf("service %s: volume %s: %s not supported by the container runtime and will be ignored", key, volume.Target, strings.Join(volume.Ignored, ", ")))
 			}
 		}
 	}

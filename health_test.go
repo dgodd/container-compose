@@ -145,8 +145,7 @@ func TestRunWaitsForHealthyDependency(t *testing.T) {
 	}
 }
 
-func TestCompletedConditionWarns(t *testing.T) {
-	path := writeCompose(t, `services:
+const completionCompose = `services:
   migrate:
     image: app:1
   web:
@@ -154,13 +153,173 @@ func TestCompletedConditionWarns(t *testing.T) {
     depends_on:
       migrate:
         condition: service_completed_successfully
-`)
+`
+
+func TestUpRunsCompletionDependencyInForeground(t *testing.T) {
+	path := writeCompose(t, completionCompose)
+	r := runtimeRunner(nil)
+	if code := run([]string{"-f", path, "-p", "p", "up"}, r); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if got := createdNames(r); !reflect.DeepEqual(got, []string{"p-migrate", "p-web"}) {
+		t.Fatalf("created %v", got)
+	}
+	migrate := r.runStderrCalls[0]
+	for _, flag := range []string{"--detach", "-i", "-t"} {
+		if hasSubsequence(migrate, []string{flag}) {
+			t.Errorf("foreground run should not pass %s: %v", flag, migrate)
+		}
+	}
+	if !hasSubsequence(r.runStderrCalls[1], []string{"--detach"}) {
+		t.Errorf("web should run detached: %v", r.runStderrCalls[1])
+	}
+	// Attached up follows only the long-running service.
+	var logs [][]string
+	for _, call := range r.runCalls {
+		if call[0] == "logs" {
+			logs = append(logs, call)
+		}
+	}
+	if !reflect.DeepEqual(logs, [][]string{{"logs", "-f", "p-web"}}) {
+		t.Fatalf("logs calls = %v", logs)
+	}
+}
+
+func TestUpSkipsDependentsWhenCompletionFails(t *testing.T) {
+	path := writeCompose(t, completionCompose)
+	r := runtimeRunner(nil)
+	r.runStderrFn = func(args []string) (string, error) {
+		if hasSubsequence(args, []string{"--name", "p-migrate"}) {
+			return "", errors.New("exit status 3")
+		}
+		return "", nil
+	}
+	if code := run([]string{"-f", path, "-p", "p", "up", "-d"}, r); code != exitFailure {
+		t.Fatalf("exit = %d, want %d", code, exitFailure)
+	}
+	if got := createdNames(r); !reflect.DeepEqual(got, []string{"p-migrate"}) {
+		t.Fatalf("web should not start after a failed migration; created %v", got)
+	}
+}
+
+func TestCompletionDependencyRestartsStoppedContainerAttached(t *testing.T) {
+	path := writeCompose(t, completionCompose)
 	config, err := getConfig(path, "p")
 	if err != nil {
 		t.Fatalf("getConfig: %v", err)
 	}
-	warnings := strings.Join(config.Warnings(), "\n")
-	if !strings.Contains(warnings, "service_completed_successfully") {
-		t.Fatalf("expected a warning, got %q", warnings)
+	hash, err := config.Services["migrate"].DesiredConfigHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := runtimeRunner(func(args []string) ([]byte, error) {
+		if args[0] == "inspect" && args[1] == "p-migrate" {
+			return []byte(`[{"configuration":{"labels":{"` + labelConfigHash + `":"` + hash + `"}},"status":{"state":"stopped"}}]`), nil
+		}
+		return nil, ErrContainerNotFound
+	})
+	if code := run([]string{"-f", path, "-p", "p", "up", "-d"}, r); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if len(r.runCalls) == 0 || !reflect.DeepEqual(r.runCalls[0], []string{"start", "--attach", "p-migrate"}) {
+		t.Fatalf("calls = %v", r.runCalls)
+	}
+	if got := createdNames(r); !reflect.DeepEqual(got, []string{"p-web"}) {
+		t.Fatalf("created %v", got)
+	}
+}
+
+func TestCompletionDependencyWaitsForRunningContainer(t *testing.T) {
+	path := writeCompose(t, completionCompose)
+	config, err := getConfig(path, "p")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	hash, _ := config.Services["migrate"].DesiredConfigHash()
+	inspects := 0
+	r := runtimeRunner(func(args []string) ([]byte, error) {
+		if args[0] == "inspect" && args[1] == "p-migrate" {
+			inspects++
+			state := "running"
+			if inspects > 2 {
+				state = "stopped"
+			}
+			return []byte(`[{"configuration":{"labels":{"` + labelConfigHash + `":"` + hash + `"}},"status":{"state":"` + state + `"}}]`), nil
+		}
+		return nil, ErrContainerNotFound
+	})
+	if code := run([]string{"-f", path, "-p", "p", "up", "-d"}, r); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if inspects != 3 {
+		t.Fatalf("inspects = %d, want 3", inspects)
+	}
+	if got := createdNames(r); !reflect.DeepEqual(got, []string{"p-web"}) {
+		t.Fatalf("created %v", got)
+	}
+}
+
+func TestForegroundRunKeepsConfigHash(t *testing.T) {
+	service := &Service{Name: "p-migrate", Project: "p", Key: "migrate", Image: "app:1"}
+	args, err := service.RunArgs(RunOptions{Foreground: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := service.DesiredConfigHash()
+	if !hasSubsequence(args, []string{"--label", labelConfigHash + "=" + want}) {
+		t.Fatalf("foreground run should carry the detached config hash: %v", args)
+	}
+}
+
+func TestHealthcheckTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		timeout string
+		want    time.Duration
+	}{{"", 30 * time.Second}, {"4s", 4 * time.Second}, {"0s", 30 * time.Second}} {
+		service := &Service{Key: "db", Name: "p-db", Healthcheck: &Healthcheck{Test: HealthTest{"CMD", "true"}, Timeout: tc.timeout}}
+		r := healthRunner(0)
+		if err := service.WaitHealthy(r); err != nil {
+			t.Fatalf("WaitHealthy: %v", err)
+		}
+		if !reflect.DeepEqual(r.timeouts, []time.Duration{tc.want}) {
+			t.Errorf("timeout %q: probes used %v, want %v", tc.timeout, r.timeouts, tc.want)
+		}
+	}
+	bad := &Service{Key: "db", Healthcheck: &Healthcheck{Test: HealthTest{"CMD", "true"}, Timeout: "-1s"}}
+	if err := bad.WaitHealthy(&fakeRunner{}); err == nil {
+		t.Fatal("expected an error for a negative timeout")
+	}
+}
+
+func TestFailedDependencyReportedBeforeHealthWait(t *testing.T) {
+	path := writeCompose(t, `services:
+  migrate:
+    image: app:1
+  db:
+    image: postgres:16
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+  web:
+    image: app:1
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+`)
+	r := healthRunner(0)
+	r.runStderrFn = func(args []string) (string, error) {
+		if hasSubsequence(args, []string{"--name", "p-migrate"}) {
+			return "", errors.New("exit status 1")
+		}
+		return "", nil
+	}
+	if code := run([]string{"-f", path, "-p", "p", "up", "-d"}, r); code != exitFailure {
+		t.Fatalf("exit = %d, want %d", code, exitFailure)
+	}
+	for _, call := range r.outputCalls {
+		if call[0] == "exec" {
+			t.Fatalf("should not probe db once migrate has failed: %v", r.outputCalls)
+		}
 	}
 }

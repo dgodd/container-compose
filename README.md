@@ -86,10 +86,10 @@ Ctrl-C (or SIGTERM) does not kill the tool mid-step: the running `container` com
 |---|---|
 | `services.<name>.image` | Required. |
 | `services.<name>.platform` | Passed as `--platform` (e.g. `linux/amd64`). |
-| `services.<name>.ports` | Short syntax is passed as `-p` (`[host-ip:]host-port:container-port[/protocol]`). Long syntax (`target`, `published`, `host_ip`, `protocol`) is converted to the short form; `mode`, `name`, and `app_protocol` are ignored. |
+| `services.<name>.ports` | Short syntax is passed as `-p` (`[host-ip:]host-port:container-port[/protocol]`). Long syntax (`target`, `published`, `host_ip`, `protocol`) is converted to the short form. `mode` only matters to Swarm, and `name`/`app_protocol` are metadata, so they have no effect. |
 | `services.<name>.environment` | Array or mapping form; passed as `--env`. Bare `- KEY` entries inherit from the host. |
 | `services.<name>.env_file` | One or more env files, resolved relative to the compose file, overriding `.env`. Inline `environment` wins. |
-| `services.<name>.volumes` | Short and long syntax. Bind mounts become `--mount type=bind` (relative sources resolve against the compose file); named volumes become `type=volume`. `:ro` / `read_only: true` map to `readonly`. Long-form `type: tmpfs` becomes `--tmpfs`. Long-form `bind`/`volume`/`tmpfs` sub-options are ignored. |
+| `services.<name>.volumes` | Short and long syntax. Bind mounts become `--mount type=bind` (relative sources resolve against the compose file); named volumes become `type=volume`. `:ro` / `read_only: true` map to `readonly`. Long-form `type: tmpfs` becomes `--tmpfs`. Missing bind sources are created as directories before the container is created, unless `bind.create_host_path: false` is set (then a missing source is an error). Other sub-options (`bind.propagation`, `bind.selinux`, `volume.nocopy`, `volume.subpath`, `tmpfs.size`, `tmpfs.mode`, `consistency`) cannot be expressed by the runtime and are ignored with a warning. |
 | `services.<name>.command` | String or list; appended after the image. |
 | `services.<name>.entrypoint` | String or list (exec form); the first element is passed as `--entrypoint`, the rest become leading args. |
 | `services.<name>.working_dir` | Passed as `--workdir`. |
@@ -102,8 +102,8 @@ Ctrl-C (or SIGTERM) does not kill the tool mid-step: the running `container` com
 | `services.<name>.init` | Passed as `--init`. |
 | `services.<name>.read_only` | Passed as `--read-only`. |
 | `services.<name>.shm_size` | Passed as `--shm-size`. |
-| `services.<name>.depends_on` | Short list or long mapping form. Used for startup ordering and dependency inclusion. `condition: service_healthy` waits for the dependency's healthcheck to pass; `service_completed_successfully` is treated as `service_started` (with a warning). A service is skipped if one of its dependencies failed to start. |
-| `services.<name>.healthcheck` | `test` (string, `CMD`, `CMD-SHELL`, `NONE`), `interval`, `retries`, `start_period`, `start_interval`, `disable`. Run with `container exec` when a dependent uses `service_healthy`; failures during `start_period` do not count. `timeout` is not enforced. |
+| `services.<name>.depends_on` | Short list or long mapping form. Used for startup ordering and dependency inclusion. `condition: service_healthy` waits for the dependency's healthcheck to pass. `condition: service_completed_successfully` runs the dependency in the foreground (`container run` without `--detach`, or `container start --attach` for an existing container) and only continues if it exits with status 0; an attached `up` does not follow its logs afterwards. If that dependency is already running, the tool waits for it to stop, but cannot see its exit status. A service is skipped if one of its dependencies failed. |
+| `services.<name>.healthcheck` | `test` (string, `CMD`, `CMD-SHELL`, `NONE`), `interval`, `retries`, `start_period`, `start_interval`, `disable`. Run with `container exec` when a dependent uses `service_healthy`; failures during `start_period` do not count. A probe running longer than `timeout` (default 30s) is killed and counts as a failure. |
 | `services.<name>.profiles` | Services are included when one of their profiles is active. |
 | `services.<name>.pull_policy` | `always`, `never`, or `missing` (default). |
 | `services.<name>.stop_grace_period` | Passed to `stop --time` (duration or seconds). |
@@ -116,7 +116,7 @@ Ctrl-C (or SIGTERM) does not kill the tool mid-step: the running `container` com
 
 ### Parsed but not supported
 
-These are accepted so existing files load, but they are ignored (a warning is printed): `restart`, `hostname`, `privileged`, `extra_hosts`, and the `service_completed_successfully` dependency condition. Other unknown fields are silently ignored.
+These are accepted so existing files load, but they are ignored (a warning is printed): `restart`, `hostname`, `privileged`, `extra_hosts`, and the volume sub-options listed above. Other unknown fields are silently ignored.
 
 ## Variable interpolation and `.env`
 

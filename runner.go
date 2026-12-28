@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrContainerNotFound indicates that the requested container does not exist.
@@ -40,6 +42,9 @@ type Runner interface {
 	// Output invokes container with args, capturing stdout. Stderr is captured
 	// and exposed through the returned error.
 	Output(args ...string) ([]byte, error)
+	// OutputTimeout is Output with a deadline: the command is killed, and an
+	// error returned, if it runs longer than timeout.
+	OutputTimeout(timeout time.Duration, args ...string) ([]byte, error)
 	// RunCaptureStderr invokes container with args, streaming stdin/stdout
 	// while teeing stderr to the process, and returns the captured stderr.
 	RunCaptureStderr(args ...string) (string, error)
@@ -77,7 +82,23 @@ func (execRunner) RunIO(stdin io.Reader, stdout, stderr io.Writer, args ...strin
 }
 
 func (execRunner) Output(args ...string) ([]byte, error) {
-	cmd := exec.Command("container", args...)
+	return captureOutput(exec.Command("container", args...), args)
+}
+
+func (execRunner) OutputTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "container", args...)
+	// Don't wait on output pipes held open by anything the command started.
+	cmd.WaitDelay = time.Second
+	out, err := captureOutput(cmd, args)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("container %s: timed out after %s", strings.Join(args, " "), timeout)
+	}
+	return out, err
+}
+
+func captureOutput(cmd *exec.Cmd, args []string) ([]byte, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

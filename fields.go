@@ -77,6 +77,11 @@ type ServiceVolume struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	// NoCreateHostPath is set by `bind.create_host_path: false`: a missing
+	// bind source is then an error instead of being created.
+	NoCreateHostPath bool
+	// Ignored lists long-syntax options the runtime cannot express.
+	Ignored []string
 }
 
 // VolumeList accepts the compose short syntax ("src:target[:ro]") and the
@@ -84,10 +89,24 @@ type ServiceVolume struct {
 type VolumeList []ServiceVolume
 
 type longVolume struct {
-	Type     string `yaml:"type"`
-	Source   string `yaml:"source"`
-	Target   string `yaml:"target"`
-	ReadOnly bool   `yaml:"read_only"`
+	Type        string `yaml:"type"`
+	Source      string `yaml:"source"`
+	Target      string `yaml:"target"`
+	ReadOnly    bool   `yaml:"read_only"`
+	Consistency string `yaml:"consistency"`
+	Bind        *struct {
+		CreateHostPath *bool  `yaml:"create_host_path"`
+		Propagation    string `yaml:"propagation"`
+		SELinux        string `yaml:"selinux"`
+	} `yaml:"bind"`
+	Volume *struct {
+		NoCopy  bool   `yaml:"nocopy"`
+		Subpath string `yaml:"subpath"`
+	} `yaml:"volume"`
+	Tmpfs *struct {
+		Size string `yaml:"size"`
+		Mode string `yaml:"mode"`
+	} `yaml:"tmpfs"`
 }
 
 func (l *VolumeList) UnmarshalYAML(value *yaml.Node) error {
@@ -149,6 +168,28 @@ func (lv longVolume) volume() (ServiceVolume, error) {
 	default:
 		return v, fmt.Errorf("unsupported volume type %q", lv.Type)
 	}
+
+	// Sub-options. The runtime's --mount accepts only type, source, target
+	// and readonly, and --tmpfs only a path, so the rest are reported.
+	ignore := func(name string, set bool) {
+		if set {
+			v.Ignored = append(v.Ignored, name)
+		}
+	}
+	ignore("consistency", lv.Consistency != "")
+	if b := lv.Bind; b != nil {
+		v.NoCreateHostPath = b.CreateHostPath != nil && !*b.CreateHostPath
+		ignore("bind.propagation", b.Propagation != "")
+		ignore("bind.selinux", b.SELinux != "")
+	}
+	if vol := lv.Volume; vol != nil {
+		ignore("volume.nocopy", vol.NoCopy)
+		ignore("volume.subpath", vol.Subpath != "")
+	}
+	if t := lv.Tmpfs; t != nil {
+		ignore("tmpfs.size", t.Size != "")
+		ignore("tmpfs.mode", t.Mode != "")
+	}
 	return v, nil
 }
 
@@ -181,7 +222,7 @@ func parseVolumeSpec(spec string) (ServiceVolume, error) {
 // MarshalYAML prints the short syntax when it round-trips unambiguously,
 // and the long syntax otherwise.
 func (v ServiceVolume) MarshalYAML() (interface{}, error) {
-	short := v.Type == "volume" || (v.Type == "bind" && isBindSource(v.Source))
+	short := v.Type == "volume" || (v.Type == "bind" && isBindSource(v.Source) && !v.NoCreateHostPath)
 	if !short {
 		m := map[string]interface{}{"type": v.Type, "target": v.Target}
 		if v.Source != "" {
@@ -189,6 +230,9 @@ func (v ServiceVolume) MarshalYAML() (interface{}, error) {
 		}
 		if v.ReadOnly {
 			m["read_only"] = true
+		}
+		if v.NoCreateHostPath {
+			m["bind"] = map[string]interface{}{"create_host_path": false}
 		}
 		return m, nil
 	}

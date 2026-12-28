@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 )
 
 // cmdEnv is what every command handler receives.
@@ -137,6 +138,15 @@ func cmdUp(env *cmdEnv, p *parsedArgs) int {
 	if code != exitOK || p.Bool("detach") {
 		return code
 	}
+	// Run-to-completion services have already exited; follow the rest.
+	completion := completionServices(services)
+	var longRunning []*Service
+	for _, s := range services {
+		if !completion[s.Key] {
+			longRunning = append(longRunning, s)
+		}
+	}
+	services = longRunning
 	if followLogs(env.r, services, 0) != nil && !interrupted() {
 		code = exitFailure
 	}
@@ -163,6 +173,7 @@ func startServices(env *cmdEnv, opts startOptions) ([]*Service, int) {
 		result.fail(err)
 	}
 	health := newHealthTracker(config)
+	completion := completionServices(services)
 	for _, service := range services {
 		if interrupted() {
 			break
@@ -172,7 +183,11 @@ func startServices(env *cmdEnv, opts startOptions) ([]*Service, int) {
 			result.fail(serviceError(service, err))
 			continue
 		}
-		if err := startService(r, service, opts); err != nil {
+		start := startService
+		if completion[service.Key] {
+			start = runToCompletion
+		}
+		if err := start(r, service, opts); err != nil {
 			health.markFailed(service.Key)
 			result.fail(serviceError(service, err))
 		}
@@ -183,6 +198,80 @@ func startServices(env *cmdEnv, opts startOptions) ([]*Service, int) {
 		}
 	}
 	return services, result.code()
+}
+
+// completionServices returns the keys of services that another of the given
+// services depends on with `condition: service_completed_successfully`.
+func completionServices(services []*Service) map[string]bool {
+	keys := map[string]bool{}
+	for _, s := range services {
+		for _, dep := range s.DependsOn {
+			if dep.Condition == conditionCompleted {
+				keys[dep.Service] = true
+			}
+		}
+	}
+	return keys
+}
+
+// runToCompletion runs a service in the foreground and returns an error
+// unless it exits with status 0. Services after it in dependency order
+// therefore only start once it has completed successfully.
+func runToCompletion(r Runner, service *Service, opts startOptions) error {
+	inspectData, err := service.Inspect(r)
+	switch {
+	case errors.Is(err, ErrContainerNotFound):
+		log.Printf("Running service %s to completion\n", service.Name)
+		if err := service.EnsureImage(r); err != nil {
+			return err
+		}
+		return service.Start(r, RunOptions{Foreground: true})
+	case err != nil:
+		return err
+	}
+
+	recreate, reason := opts.forceRecreate, "--force-recreate"
+	if !recreate && !opts.noRecreate {
+		changed, changeReason, err := service.NeedsRecreate(inspectData)
+		if err != nil {
+			return err
+		}
+		recreate, reason = changed, changeReason
+	}
+	if recreate {
+		log.Printf("Recreating service %s (%s) and running it to completion\n", service.Name, reason)
+		if err := service.EnsureImage(r); err != nil {
+			return err
+		}
+		if inspectData.Status.State == "running" {
+			if err := service.Stop(r); err != nil {
+				return err
+			}
+		}
+		if err := service.Remove(r); err != nil {
+			return err
+		}
+		return service.Start(r, RunOptions{Foreground: true})
+	}
+
+	if inspectData.Status.State == "running" {
+		// Already started by someone else: wait for it to stop. The runtime
+		// does not report the exit status of a container we did not attach to.
+		log.Printf("Waiting for running service %s to finish\n", service.Name)
+		for inspectData.Status.State == "running" {
+			if interrupted() {
+				return errInterrupted
+			}
+			sleep(time.Second)
+			if inspectData, err = service.Inspect(r); err != nil {
+				return err
+			}
+		}
+		log.Printf("Service %s finished; its exit status is not available, so it is treated as successful\n", service.Name)
+		return nil
+	}
+	log.Printf("Running service %s to completion\n", service.Name)
+	return service.StartAttached(r)
 }
 
 // startService brings one service to the running state, creating, starting

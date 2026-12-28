@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -206,5 +207,95 @@ func TestHealthTestForms(t *testing.T) {
 	var nilCheck *Healthcheck
 	if _, ok := nilCheck.probeArgs(); ok {
 		t.Error("nil healthcheck should not probe")
+	}
+}
+
+func TestVolumeSubOptions(t *testing.T) {
+	input := `volumes:
+  - type: bind
+    source: ./must-exist
+    target: /a
+    bind:
+      create_host_path: false
+      propagation: rshared
+  - type: volume
+    source: data
+    target: /b
+    volume:
+      nocopy: true
+      subpath: sub
+  - type: tmpfs
+    target: /c
+    tmpfs:
+      size: 1000000
+      mode: 1777
+`
+	var wrapper struct {
+		Volumes VolumeList `yaml:"volumes"`
+	}
+	if err := yaml.Unmarshal([]byte(input), &wrapper); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	v := wrapper.Volumes
+	if !v[0].NoCreateHostPath || !reflect.DeepEqual(v[0].Ignored, []string{"bind.propagation"}) {
+		t.Errorf("bind = %+v", v[0])
+	}
+	if !reflect.DeepEqual(v[1].Ignored, []string{"volume.nocopy", "volume.subpath"}) {
+		t.Errorf("volume = %+v", v[1])
+	}
+	if !reflect.DeepEqual(v[2].Ignored, []string{"tmpfs.size", "tmpfs.mode"}) {
+		t.Errorf("tmpfs = %+v", v[2])
+	}
+
+	out, err := yaml.Marshal(v[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "create_host_path: false") {
+		t.Errorf("marshal should keep create_host_path: false:\n%s", out)
+	}
+}
+
+func TestIgnoredVolumeOptionsWarn(t *testing.T) {
+	path := writeCompose(t, `services:
+  web:
+    image: nginx:1
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 64m
+`)
+	config, err := getConfig(path, "p")
+	if err != nil {
+		t.Fatalf("getConfig: %v", err)
+	}
+	warnings := strings.Join(config.Warnings(), "\n")
+	if !strings.Contains(warnings, "volume /tmp: tmpfs.size") {
+		t.Fatalf("expected a warning, got %q", warnings)
+	}
+}
+
+func TestStartCreatesMissingBindSource(t *testing.T) {
+	base := t.TempDir()
+	service := &Service{Name: "p-web", Image: "nginx:1", ProjectDir: base, Volumes: shortVolumes("./data/nested:/data")}
+	r := &fakeRunner{}
+	if err := service.Start(r, RunOptions{Detach: true}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(base, "data", "nested")); err != nil || !info.IsDir() {
+		t.Fatalf("expected the bind source to be created: %v", err)
+	}
+
+	service.Volumes = VolumeList{{Type: "bind", Source: "./absent", Target: "/x", NoCreateHostPath: true}}
+	r = &fakeRunner{}
+	if err := service.Start(r, RunOptions{Detach: true}); err == nil || !strings.Contains(err.Error(), "create_host_path") {
+		t.Fatalf("expected a missing-source error, got %v", err)
+	}
+	if len(r.runStderrCalls) != 0 {
+		t.Fatalf("should not run the container, got %v", r.runStderrCalls)
+	}
+	if _, err := os.Stat(filepath.Join(base, "absent")); err == nil {
+		t.Fatal("source should not be created when create_host_path is false")
 	}
 }

@@ -28,6 +28,7 @@ type fakeRunner struct {
 	runStderrCalls [][]string
 	runIOCalls     [][]string
 	runIOStdin     []string
+	timeouts       []time.Duration
 	runFn          func(args []string) error
 	outputFn       func(args []string) ([]byte, error)
 	runStderrFn    func(args []string) (string, error)
@@ -55,6 +56,13 @@ func (f *fakeRunner) Output(args ...string) ([]byte, error) {
 		return f.outputFn(args)
 	}
 	return nil, nil
+}
+
+func (f *fakeRunner) OutputTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	f.timeouts = append(f.timeouts, timeout)
+	f.mu.Unlock()
+	return f.Output(args...)
 }
 
 func (f *fakeRunner) RunCaptureStderr(args ...string) (string, error) {

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,6 +68,10 @@ func (s *Service) Inspect(r Runner) (*InspectData, error) {
 type RunOptions struct {
 	// Detach runs the container in the background.
 	Detach bool
+	// Foreground runs the container attached to stdout/stderr without stdin,
+	// so the call returns the container's exit status. It is used for
+	// dependencies with `condition: service_completed_successfully`.
+	Foreground bool
 	// OneOff removes the container when it stops, for `run` invocations.
 	OneOff bool
 	// Extra is appended as positional arguments after the image.
@@ -81,14 +87,18 @@ const (
 )
 
 // RunArgs builds the full `container run` argument list, including tracking
-// labels. The config hash is computed from the runtime arguments *before* the
-// tracking labels are appended, so it reflects only the desired configuration.
+// labels. The config hash is always that of the detached form (see
+// DesiredConfigHash), so how a container was run (detached or in the
+// foreground) does not by itself make it look changed.
 func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
 	args, err := s.buildRunArgs(opts)
 	if err != nil {
 		return nil, err
 	}
-	hash := configHash(args)
+	hash, err := s.DesiredConfigHash()
+	if err != nil {
+		return nil, err
+	}
 	args = append(args,
 		"--label", labelProject+"="+s.Project,
 		"--label", labelService+"="+s.Key,
@@ -138,9 +148,12 @@ func (s *Service) buildRunArgs(opts RunOptions) ([]string, error) {
 	if opts.OneOff {
 		args = append(args, "--rm")
 	}
-	if opts.Detach {
+	switch {
+	case opts.Detach:
 		args = append(args, "--detach")
-	} else {
+	case opts.Foreground:
+		// Attached output, no stdin: the call returns the exit status.
+	default:
 		// Attached runs should keep stdin open for interactive commands.
 		args = append(args, "-i")
 		if isTerminal(os.Stdin) {
@@ -230,7 +243,38 @@ func (s *Service) Start(r Runner, opts RunOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := s.prepareBindSources(); err != nil {
+		return err
+	}
 	return runContainerWithAuthRetry(r, args, s.Image)
+}
+
+// prepareBindSources creates missing bind-mount source directories, as
+// Compose does, unless `bind.create_host_path: false` is set, in which case a
+// missing source is an error.
+func (s *Service) prepareBindSources() error {
+	for _, v := range s.Volumes {
+		if v.Type != "bind" {
+			continue
+		}
+		path, err := resolveHostPath(v.Source, s.ProjectDir)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if v.NoCreateHostPath {
+			return fmt.Errorf("bind mount source %s does not exist and create_host_path is false", path)
+		}
+		log.Printf("Creating missing bind mount source %s\n", path)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RestartService stops (if running) and starts the service container,
@@ -316,6 +360,12 @@ func (s *Service) Stop(r Runner) error {
 // StartExisting starts an already-created, stopped container.
 func (s *Service) StartExisting(r Runner) error {
 	return r.Run("start", s.Name)
+}
+
+// StartAttached starts an already-created, stopped container and waits for it
+// to exit, returning an error if it exits with a non-zero status.
+func (s *Service) StartAttached(r Runner) error {
+	return r.Run("start", "--attach", s.Name)
 }
 
 // LogsArgs builds the `container logs` arguments for the service.

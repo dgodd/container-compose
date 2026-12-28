@@ -16,6 +16,7 @@ var (
 // Compose defaults for healthcheck timing.
 const (
 	defaultHealthInterval      = 30 * time.Second
+	defaultHealthTimeout       = 30 * time.Second
 	defaultHealthStartInterval = 5 * time.Second
 	defaultHealthRetries       = 3
 )
@@ -56,8 +57,8 @@ func parseHealthDuration(field, value string, fallback time.Duration) (time.Dura
 }
 
 // WaitHealthy runs the service's healthcheck via `container exec` until it
-// passes. Failures during start_period do not count toward retries. The
-// probe timeout is not enforced, because the runtime's exec has no timeout.
+// passes. Failures during start_period do not count toward retries. A probe
+// that runs longer than timeout is killed and counts as a failure.
 func (s *Service) WaitHealthy(r Runner) error {
 	probe, ok := s.Healthcheck.probeArgs()
 	if !ok {
@@ -67,6 +68,13 @@ func (s *Service) WaitHealthy(r Runner) error {
 	interval, err := parseHealthDuration("interval", h.Interval, defaultHealthInterval)
 	if err != nil {
 		return err
+	}
+	timeout, err := parseHealthDuration("timeout", h.Timeout, defaultHealthTimeout)
+	if err != nil {
+		return err
+	}
+	if timeout == 0 {
+		timeout = defaultHealthTimeout
 	}
 	startInterval, err := parseHealthDuration("start_interval", h.StartInterval, defaultHealthStartInterval)
 	if err != nil {
@@ -88,7 +96,7 @@ func (s *Service) WaitHealthy(r Runner) error {
 		if interrupted() {
 			return errInterrupted
 		}
-		_, err := r.Output(args...)
+		_, err := r.OutputTimeout(timeout, args...)
 		if err == nil {
 			return nil
 		}
@@ -123,10 +131,13 @@ func (t *healthTracker) markFailed(key string) { t.failed[key] = true }
 
 // waitForDependencies blocks until the service's dependencies are ready.
 func (t *healthTracker) waitForDependencies(r Runner, service *Service) error {
+	// Report a failed dependency before spending time on health checks.
 	for _, dep := range service.DependsOn {
 		if t.failed[dep.Service] {
 			return fmt.Errorf("dependency %s failed to start", dep.Service)
 		}
+	}
+	for _, dep := range service.DependsOn {
 		if dep.Condition != conditionHealthy || t.healthy[dep.Service] {
 			continue
 		}
