@@ -73,11 +73,11 @@ func TestDependsOnForms(t *testing.T) {
 		input string
 		want  DependsOn
 	}{
-		{name: "short", input: "depends_on: [db, redis]", want: DependsOn{"db", "redis"}},
+		{name: "short", input: "depends_on: [db, redis]", want: deps("db", "redis")},
 		{
 			name:  "long form conditions",
 			input: "depends_on:\n  redis:\n    condition: service_started\n  db:\n    condition: service_healthy\n",
-			want:  DependsOn{"db", "redis"},
+			want:  DependsOn{{Service: "db", Condition: conditionHealthy}, {Service: "redis", Condition: conditionStarted}},
 		},
 	}
 	for _, tc := range cases {
@@ -157,8 +157,8 @@ func TestOverridePath(t *testing.T) {
 func TestSortedServicesDependencies(t *testing.T) {
 	config := &Config{Services: map[string]*Service{
 		"a": {Key: "a"},
-		"b": {Key: "b", DependsOn: DependsOn{"a"}},
-		"c": {Key: "c", DependsOn: DependsOn{"b"}},
+		"b": {Key: "b", DependsOn: deps("a")},
+		"c": {Key: "c", DependsOn: deps("b")},
 	}}
 	got := []string{}
 	for _, svc := range sortedServices(config) {
@@ -172,8 +172,8 @@ func TestSortedServicesDependencies(t *testing.T) {
 
 func TestSortedServicesCircularDoesNotHang(t *testing.T) {
 	config := &Config{Services: map[string]*Service{
-		"a": {Key: "a", DependsOn: DependsOn{"b"}},
-		"b": {Key: "b", DependsOn: DependsOn{"a"}},
+		"a": {Key: "a", DependsOn: deps("b")},
+		"b": {Key: "b", DependsOn: deps("a")},
 	}}
 	got := sortedServices(config)
 	if len(got) != 2 {
@@ -436,7 +436,10 @@ volumes:
 	if !reflect.DeepEqual(web.Networks, wantNetworks) {
 		t.Fatalf("networks = %v, want %v", web.Networks, wantNetworks)
 	}
-	wantVolumes := []string{"proj_dbdata:/data", "./local:/local"}
+	wantVolumes := VolumeList{
+		{Type: "volume", Source: "proj_dbdata", Target: "/data"},
+		{Type: "bind", Source: "./local", Target: "/local"},
+	}
 	if !reflect.DeepEqual(web.Volumes, wantVolumes) {
 		t.Fatalf("volumes = %v, want %v", web.Volumes, wantVolumes)
 	}

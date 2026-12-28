@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -66,6 +69,10 @@ func (s *Service) Inspect(r Runner) (*InspectData, error) {
 type RunOptions struct {
 	// Detach runs the container in the background.
 	Detach bool
+	// Foreground runs the container attached to stdout/stderr without stdin,
+	// so the call returns the container's exit status. It is used for
+	// dependencies with `condition: service_completed_successfully`.
+	Foreground bool
 	// OneOff removes the container when it stops, for `run` invocations.
 	OneOff bool
 	// Extra is appended as positional arguments after the image.
@@ -81,16 +88,20 @@ const (
 )
 
 // RunArgs builds the full `container run` argument list, including tracking
-// labels. The config hash is computed from the runtime arguments *before* the
-// tracking labels are added, so it reflects only the desired configuration.
-// The labels go before the image: the runtime passes everything after the
-// image to the container's process.
+// labels. The config hash is always that of the detached form (see
+// DesiredConfigHash), so how a container was run (detached or in the
+// foreground) does not by itself make it look changed. The labels go before
+// the image: the runtime passes everything after the image to the container's
+// process.
 func (s *Service) RunArgs(opts RunOptions) ([]string, error) {
 	options, positional, err := s.buildRunArgs(opts)
 	if err != nil {
 		return nil, err
 	}
-	hash := configHash(append(append([]string(nil), options...), positional...))
+	hash, err := s.DesiredConfigHash()
+	if err != nil {
+		return nil, err
+	}
 	args := append(options,
 		"--label", labelProject+"="+s.Project,
 		"--label", labelService+"="+s.Key,
@@ -141,9 +152,12 @@ func (s *Service) buildRunArgs(opts RunOptions) (options, positional []string, e
 	if opts.OneOff {
 		args = append(args, "--rm")
 	}
-	if opts.Detach {
+	switch {
+	case opts.Detach:
 		args = append(args, "--detach")
-	} else {
+	case opts.Foreground:
+		// Attached output, no stdin: the call returns the exit status.
+	default:
 		// Attached runs should keep stdin open for interactive commands.
 		args = append(args, "-i")
 		if isTerminal(os.Stdin) {
@@ -230,7 +244,38 @@ func (s *Service) Start(r Runner, opts RunOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := s.prepareBindSources(); err != nil {
+		return err
+	}
 	return runContainerWithAuthRetry(r, args, s.Image)
+}
+
+// prepareBindSources creates missing bind-mount source directories, as
+// Compose does, unless `bind.create_host_path: false` is set, in which case a
+// missing source is an error.
+func (s *Service) prepareBindSources() error {
+	for _, v := range s.Volumes {
+		if v.Type != "bind" {
+			continue
+		}
+		path, err := resolveHostPath(v.Source, s.ProjectDir)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if v.NoCreateHostPath {
+			return fmt.Errorf("bind mount source %s does not exist and create_host_path is false", path)
+		}
+		log.Printf("Creating missing bind mount source %s\n", path)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RestartService stops (if running) and starts the service container,
@@ -318,17 +363,31 @@ func (s *Service) StartExisting(r Runner) error {
 	return r.Run("start", s.Name)
 }
 
-// Logs prints or streams the service container's logs.
-func (s *Service) Logs(r Runner, follow bool, tail int) error {
+// StartAttached starts an already-created, stopped container and waits for it
+// to exit, returning an error if it exits with a non-zero status.
+func (s *Service) StartAttached(r Runner) error {
+	return r.Run("start", "--attach", s.Name)
+}
+
+// LogsArgs builds the `container logs` arguments for the service.
+func (s *Service) LogsArgs(follow bool, tail int) []string {
 	args := []string{"logs"}
 	if follow {
 		args = append(args, "-f")
 	}
 	if tail > 0 {
-		args = append(args, "-n", fmt.Sprintf("%d", tail))
+		args = append(args, "-n", strconv.Itoa(tail))
 	}
-	args = append(args, s.Name)
-	return r.Run(args...)
+	return append(args, s.Name)
+}
+
+// Logs prints or streams the service container's logs to stdout/stderr, or to
+// the given writers when they are non-nil.
+func (s *Service) Logs(r Runner, follow bool, tail int, stdout, stderr io.Writer) error {
+	if stdout == nil && stderr == nil {
+		return r.Run(s.LogsArgs(follow, tail)...)
+	}
+	return r.RunIO(nil, stdout, stderr, s.LogsArgs(follow, tail)...)
 }
 
 // EnvVars resolves the service environment from env_file entries overridden by
@@ -414,17 +473,23 @@ func isTerminal(f *os.File) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// mountArgs translates compose volume specs into `--mount` arguments.
+// mountArgs translates service volumes into `--mount` (or `--tmpfs`)
+// arguments.
 func (s *Service) mountArgs() ([]string, error) {
 	mounts := make([]volumeMount, 0, len(s.Volumes))
+	var tmpfs []string
 	for _, volume := range s.Volumes {
-		mount, err := parseVolume(volume, s.ProjectDir)
+		if volume.Type == "tmpfs" {
+			tmpfs = append(tmpfs, "--tmpfs", volume.Target)
+			continue
+		}
+		mount, err := volume.resolve(s.ProjectDir)
 		if err != nil {
 			return nil, err
 		}
 		mounts = append(mounts, mount)
 	}
-	var args []string
+	args := tmpfs
 	for _, mount := range mounts {
 		if coveredFileMount(mount, mounts) {
 			continue
@@ -459,48 +524,36 @@ func (m volumeMount) String() string {
 }
 
 // translateVolume converts a compose short-syntax volume into the runtime's
-// `--mount` format. Named volumes are preserved; relative bind-mount sources
-// are resolved against baseDir.
+// `--mount` format.
 func translateVolume(spec, baseDir string) (string, error) {
-	mount, err := parseVolume(spec, baseDir)
+	v, err := parseVolumeSpec(spec)
+	if err != nil {
+		return "", err
+	}
+	mount, err := v.resolve(baseDir)
 	if err != nil {
 		return "", err
 	}
 	return mount.String(), nil
 }
 
-func parseVolume(spec, baseDir string) (volumeMount, error) {
-	parts := strings.Split(spec, ":")
-	var source, target, mode string
-	switch len(parts) {
-	case 1:
-		// Anonymous volume: container path only.
-		return volumeMount{Target: strings.TrimSpace(parts[0])}, nil
-	case 2:
-		source, target = parts[0], parts[1]
-	default:
-		source, target = parts[0], parts[1]
-		mode = strings.Join(parts[2:], ":")
-	}
-	mount := volumeMount{Target: strings.TrimSpace(target)}
-	if mount.Target == "" {
-		return volumeMount{}, fmt.Errorf("invalid volume %q: missing container target", spec)
-	}
-	for _, opt := range strings.Split(mode, ",") {
-		if strings.TrimSpace(opt) == "ro" {
-			mount.ReadOnly = true
+// resolve converts a bind or volume entry into a volumeMount, resolving
+// relative bind sources against baseDir.
+func (v ServiceVolume) resolve(baseDir string) (volumeMount, error) {
+	mount := volumeMount{Target: v.Target, ReadOnly: v.ReadOnly}
+	switch v.Type {
+	case "bind":
+		abs, err := resolveHostPath(v.Source, baseDir)
+		if err != nil {
+			return volumeMount{}, err
 		}
+		mount.Bind = true
+		mount.Source = abs
+	case "volume":
+		mount.Source = v.Source
+	default:
+		return volumeMount{}, fmt.Errorf("unsupported volume type %q for %s", v.Type, v.Target)
 	}
-	if !isBindSource(source) {
-		mount.Source = strings.TrimSpace(source)
-		return mount, nil
-	}
-	abs, err := resolveHostPath(source, baseDir)
-	if err != nil {
-		return volumeMount{}, err
-	}
-	mount.Bind = true
-	mount.Source = abs
 	return mount, nil
 }
 

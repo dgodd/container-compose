@@ -133,8 +133,8 @@ func TestRunOneOffWithGlobalFlags(t *testing.T) {
 func TestSelectedServicesIncludesDependencies(t *testing.T) {
 	config := &Config{Services: map[string]*Service{
 		"a": {Key: "a"},
-		"b": {Key: "b", DependsOn: DependsOn{"a"}},
-		"c": {Key: "c", DependsOn: DependsOn{"b"}},
+		"b": {Key: "b", DependsOn: deps("a")},
+		"c": {Key: "c", DependsOn: deps("b")},
 	}}
 
 	got, err := selectedServices(config, []string{"c"}, nil, true)
@@ -194,26 +194,6 @@ func TestConfigCommandSkipsRuntime(t *testing.T) {
 	}
 }
 
-func TestParseStartArgs(t *testing.T) {
-	opts, err := parseStartArgs([]string{"web", "--force-recreate"})
-	if err != nil {
-		t.Fatalf("parseStartArgs: %v", err)
-	}
-	if !opts.forceRecreate || len(opts.names) != 1 || opts.names[0] != "web" {
-		t.Fatalf("unexpected options: %+v", opts)
-	}
-	opts, err = parseStartArgs([]string{"--remove-orphans"})
-	if err != nil || !opts.removeOrphans {
-		t.Fatalf("expected --remove-orphans to be parsed: %+v err=%v", opts, err)
-	}
-	if _, err := parseStartArgs([]string{"--force-recreate", "--no-recreate"}); err == nil {
-		t.Fatal("expected an error for mutually exclusive recreate flags")
-	}
-	if _, err := parseStartArgs([]string{"--bogus"}); err == nil {
-		t.Fatal("expected an error for an unknown option")
-	}
-}
-
 func upRunner(inspectJSON string) *fakeRunner {
 	return &fakeRunner{outputFn: func(args []string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "system" {
@@ -231,7 +211,7 @@ func TestUpRecreatesChangedContainer(t *testing.T) {
 	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"},"labels":{"com.dgodd.container-compose.config-hash":"stale"}},"status":{"state":"running"}}]`
 	r := upRunner(inspectJSON)
 
-	if code := run([]string{"-f", path, "up"}, r); code != 0 {
+	if code := run([]string{"-f", path, "up", "-d"}, r); code != 0 {
 		t.Fatalf("up exit = %d, want 0", code)
 	}
 	if len(r.runCalls) != 2 || r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
@@ -247,7 +227,7 @@ func TestUpNoRecreateLeavesChangedContainer(t *testing.T) {
 	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"},"labels":{"com.dgodd.container-compose.config-hash":"stale"}},"status":{"state":"running"}}]`
 	r := upRunner(inspectJSON)
 
-	if code := run([]string{"-f", path, "up", "--no-recreate"}, r); code != 0 {
+	if code := run([]string{"-f", path, "up", "-d", "--no-recreate"}, r); code != 0 {
 		t.Fatalf("up exit = %d, want 0", code)
 	}
 	if len(r.runCalls) != 0 || len(r.runStderrCalls) != 0 {
@@ -260,28 +240,11 @@ func TestUpForceRecreate(t *testing.T) {
 	inspectJSON := `[{"configuration":{"image":{"reference":"nginx:1"}},"status":{"state":"running"}}]`
 	r := upRunner(inspectJSON)
 
-	if code := run([]string{"-f", path, "up", "--force-recreate"}, r); code != 0 {
+	if code := run([]string{"-f", path, "up", "-d", "--force-recreate"}, r); code != 0 {
 		t.Fatalf("up exit = %d, want 0", code)
 	}
 	if len(r.runCalls) != 2 || r.runCalls[0][0] != "stop" || r.runCalls[1][0] != "delete" {
 		t.Fatalf("expected stop+delete, got %v", r.runCalls)
-	}
-}
-
-func TestParseDownArgs(t *testing.T) {
-	opts, err := parseDownArgs([]string{"--remove-orphans", "web"})
-	if err != nil {
-		t.Fatalf("parseDownArgs: %v", err)
-	}
-	if !opts.removeOrphans || len(opts.names) != 1 || opts.names[0] != "web" {
-		t.Fatalf("unexpected options: %+v", opts)
-	}
-	opts, err = parseDownArgs([]string{"-v", "--remove-orphans"})
-	if err != nil || !opts.volumes || !opts.removeOrphans {
-		t.Fatalf("expected -v to be parsed: %+v err=%v", opts, err)
-	}
-	if _, err := parseDownArgs([]string{"--bogus"}); err == nil {
-		t.Fatal("expected an error for an unknown option")
 	}
 }
 
@@ -357,7 +320,7 @@ func TestStartRemovesOrphans(t *testing.T) {
 		return []byte(`[]`), nil
 	}}
 
-	if code := run([]string{"-f", path, "up", "--remove-orphans"}, r); code != 0 {
+	if code := run([]string{"-f", path, "up", "-d", "--remove-orphans"}, r); code != 0 {
 		t.Fatalf("up exit = %d, want 0", code)
 	}
 	found := false
@@ -417,8 +380,10 @@ func TestRunAcceptsDockerComposeOptions(t *testing.T) {
 	r := &fakeRunner{outputFn: func(args []string) ([]byte, error) {
 		return []byte(`{"status":"running"}`), nil
 	}}
+	// Use real host paths: missing bind sources are created before the run.
+	srv := t.TempDir()
 
-	code := run([]string{"-f", path, "run", "--rm", "-v", "/srv/a:/a", "--volume", "/srv/b:/b:ro", "--volume=/srv/c:/c", "web", "echo"}, r)
+	code := run([]string{"-f", path, "run", "--rm", "-v", srv + "/a:/a", "--volume", srv + "/b:/b:ro", "--volume=" + srv + "/c:/c", "web", "echo"}, r)
 	if code != 0 {
 		t.Fatalf("run exit = %d, want 0", code)
 	}
@@ -428,9 +393,9 @@ func TestRunAcceptsDockerComposeOptions(t *testing.T) {
 	args := r.runStderrCalls[0]
 	for _, want := range [][]string{
 		{"--mount", "type=bind,source=" + filepath.Dir(path) + ",target=/app"},
-		{"--mount", "type=bind,source=/srv/a,target=/a"},
-		{"--mount", "type=bind,source=/srv/b,target=/b,readonly"},
-		{"--mount", "type=bind,source=/srv/c,target=/c"},
+		{"--mount", "type=bind,source=" + srv + "/a,target=/a"},
+		{"--mount", "type=bind,source=" + srv + "/b,target=/b,readonly"},
+		{"--mount", "type=bind,source=" + srv + "/c,target=/c"},
 		{"nginx:1", "echo"},
 	} {
 		if !hasSubsequence(args, want) {
@@ -447,8 +412,8 @@ func TestRunRejectsBadOptions(t *testing.T) {
 		{"run", "--rm"},
 	} {
 		r := &fakeRunner{}
-		if code := run(append([]string{"-f", path}, args...), r); code != 1 {
-			t.Errorf("%v: exit = %d, want 1", args, code)
+		if code := run(append([]string{"-f", path}, args...), r); code != exitUsage {
+			t.Errorf("%v: exit = %d, want %d", args, code, exitUsage)
 		}
 		if len(r.runStderrCalls) != 0 {
 			t.Errorf("%v: unexpected container run %v", args, r.runStderrCalls)

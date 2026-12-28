@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ErrContainerNotFound indicates that the requested container does not exist.
@@ -39,9 +42,15 @@ type Runner interface {
 	// Output invokes container with args, capturing stdout. Stderr is captured
 	// and exposed through the returned error.
 	Output(args ...string) ([]byte, error)
+	// OutputTimeout is Output with a deadline: the command is killed, and an
+	// error returned, if it runs longer than timeout.
+	OutputTimeout(timeout time.Duration, args ...string) ([]byte, error)
 	// RunCaptureStderr invokes container with args, streaming stdin/stdout
 	// while teeing stderr to the process, and returns the captured stderr.
 	RunCaptureStderr(args ...string) (string, error)
+	// RunIO invokes container with args using the given streams. A nil stdin
+	// provides no input; nil stdout/stderr discard output.
+	RunIO(stdin io.Reader, stdout, stderr io.Writer, args ...string) error
 }
 
 type execRunner struct{}
@@ -51,7 +60,7 @@ func (execRunner) Run(args ...string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runTracked(cmd)
 }
 
 func (execRunner) RunCaptureStderr(args ...string) (string, error) {
@@ -60,16 +69,40 @@ func (execRunner) RunCaptureStderr(args ...string) (string, error) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
-	err := cmd.Run()
+	err := runTracked(cmd)
 	return stderr.String(), err
 }
 
-func (execRunner) Output(args ...string) ([]byte, error) {
+func (execRunner) RunIO(stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
 	cmd := exec.Command("container", args...)
-	var stderr bytes.Buffer
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return runTracked(cmd)
+}
+
+func (execRunner) Output(args ...string) ([]byte, error) {
+	return captureOutput(exec.Command("container", args...), args)
+}
+
+func (execRunner) OutputTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "container", args...)
+	// Don't wait on output pipes held open by anything the command started.
+	cmd.WaitDelay = time.Second
+	out, err := captureOutput(cmd, args)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("container %s: timed out after %s", strings.Join(args, " "), timeout)
+	}
+	return out, err
+}
+
+func captureOutput(cmd *exec.Cmd, args []string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
+	if err := runTracked(cmd); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if isNotFoundMessage(msg) {
 			return nil, fmt.Errorf("%w: %s", ErrContainerNotFound, notFoundName(msg))
@@ -80,7 +113,36 @@ func (execRunner) Output(args ...string) ([]byte, error) {
 		}
 		return nil, err
 	}
-	return out, nil
+	return stdout.Bytes(), nil
+}
+
+// children tracks running child processes so termination signals can be
+// forwarded to them.
+var children = struct {
+	sync.Mutex
+	procs map[*os.Process]struct{}
+}{procs: map[*os.Process]struct{}{}}
+
+func runTracked(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	children.Lock()
+	children.procs[cmd.Process] = struct{}{}
+	children.Unlock()
+	err := cmd.Wait()
+	children.Lock()
+	delete(children.procs, cmd.Process)
+	children.Unlock()
+	return err
+}
+
+func signalChildren(sig os.Signal) {
+	children.Lock()
+	defer children.Unlock()
+	for proc := range children.procs {
+		_ = proc.Signal(sig)
+	}
 }
 
 // isNotFoundMessage reports whether stderr from the container CLI indicates a

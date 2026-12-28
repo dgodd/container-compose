@@ -127,7 +127,7 @@ func TestRunArgs(t *testing.T) {
 		},
 		Entrypoint: ShellCommand{"/bin/sh", "-c"},
 		Command:    ShellCommand{"echo", "hi"},
-		Volumes:    []string{"./data:/data", "dbdata:/var/lib"},
+		Volumes:    shortVolumes("./data:/data", "dbdata:/var/lib"),
 	}
 	service.Deploy.Resources.Limits.Memory = "2G"
 
@@ -456,7 +456,7 @@ func TestMountArgsSkipsFileCoveredByDirectoryMount(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, ".git"), []byte("gitdir: /elsewhere\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{ProjectDir: base, Volumes: []string{"./:/app", ".git/:/app/.git"}}
+	service := &Service{ProjectDir: base, Volumes: shortVolumes("./:/app", ".git/:/app/.git")}
 
 	args, err := service.mountArgs()
 	if err != nil {
@@ -482,7 +482,7 @@ func TestMountArgsKeepsFileMountsNotCovered(t *testing.T) {
 		{"dbdata:/data", "./config:/data/config"}, // named volume, not a bind
 	}
 	for _, volumes := range cases {
-		service := &Service{ProjectDir: base, Volumes: volumes}
+		service := &Service{ProjectDir: base, Volumes: shortVolumes(volumes...)}
 		args, err := service.mountArgs()
 		if err != nil {
 			t.Fatalf("mountArgs(%v): %v", volumes, err)
