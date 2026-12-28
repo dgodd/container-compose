@@ -8,8 +8,13 @@
 
 ```
 container-compose/
-├── main.go               # CLI parsing, command dispatch, usage
+├── main.go               # Entry point: global flags → command lookup → config → dispatch
+├── cli.go                # Global/command flag parsing, command table, usage and help
+├── commands.go           # Command handlers (cmdUp, cmdStop, …) and log prefixing
 ├── config.go             # Compose model, interpolation, .env, overrides, ordering
+├── fields.go             # Long/short syntax types: ports, volumes, depends_on, healthcheck
+├── health.go             # Healthcheck probing for depends_on: service_healthy
+├── interrupt.go          # SIGINT/SIGTERM handling and the interrupted() check
 ├── service.go            # Runtime methods: inspect/run/stop/restart/exec/pull/logs
 ├── project.go            # Label-based container listing and orphan detection
 ├── resources.go          # Top-level network/volume creation and removal
@@ -30,7 +35,10 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 ## Key design decisions
 
 - **No Docker dependency** — The tool shells out to a `container` binary (Apple's runtime), not Docker. CLI flags and inspect JSON are specific to this runtime.
-- **Testable runtime boundary** — All runtime calls go through the `Runner` interface (`Run` for streaming, `Output` for capture). Command logic should not call `exec.Command` directly; tests use `fakeRunner`. `ensureRuntime` is the only preflight hook.
+- **Testable runtime boundary** — All `container` calls go through the `Runner` interface (`Run` for streaming, `Output` for capture, `RunCaptureStderr` for auth retry, `RunIO` for explicit streams such as password stdin or prefixed logs). Command logic should not call `exec.Command` directly; tests use `fakeRunner`. The only other external command, `aws`, goes through the `awsCommand` seam. `ensureRuntime` is the only preflight hook.
+- **Command table** — Each command is a `commandDef` in `cli.go` (flags, help text, handler). `run` validates the command and its flags (including `--help`) before loading the compose file. Handlers take `(*cmdEnv, *parsedArgs)` and return an exit code.
+- **Errors and exit codes** — Report failures with `reportError`/`outcome.fail` (logged as `ERROR: …`), and usage problems with `usageError` (exit 2). Exit 1 means an operation failed; 130 means interrupted.
+- **Interrupts** — `main` installs `handleSignals`; loops over services check `interrupted()` between steps. SIGTERM is forwarded to tracked child processes; Ctrl-C already reaches them through the terminal. Cleanup paths (`stopServices`) intentionally ignore interrupts.
 - **Persistent service containers** — Long-lived containers are *not* created with `--rm`; `stop`/`start` are meaningful and `down`/`rm` remove containers. One-off `run` uses `--rm`.
 - **YAML-driven** — Reads the compose file from the current directory by default; `-f`/`--file` selects another. Relative paths (volumes, env_file) resolve against the compose file's directory, not the CWD.
 - **Namespaced names** — Containers are `"<project>-<service>"` unless `container_name` is set. Project name precedence: `-p` → `COMPOSE_PROJECT_NAME` → top-level `name` → compose dir basename, then sanitized.
@@ -43,7 +51,8 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 3. Find and deep-merge an override file (`<stem>.override<ext>`, both `.yml`/`.yaml` and `docker-compose`/`compose` stems). Maps merge, slices replace, scalars overwrite.
 4. Decode into `Config`/`Service`, then resolve project name, `Service.Key` (raw name), `Service.Name` (container name).
 5. `sortedServices` topologically sorts on **raw service keys** (dependencies first), appending cycles at the end.
-6. Service `networks` references and named volume sources are resolved to project-scoped runtime names (`<project>_<name>`, or `name:` if set); external resources are left as-is.
+6. Service `ports` and `volumes` accept both short and long syntax (`fields.go`) and are normalized at decode time: ports to the runtime's short string form, volumes to `ServiceVolume{Type, Source, Target, ReadOnly}`.
+7. Service `networks` references and named volume sources are resolved to project-scoped runtime names (`<project>_<name>`, or `name:` if set); external resources are left as-is.
 
 ## `container inspect` JSON format
 
@@ -75,13 +84,13 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 
 ## Commands
 
-- **`start` / `up`** — For each selected service: if running and unchanged, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Containers whose config-hash label differs are stopped, removed, and recreated (`--force-recreate`/`--no-recreate` override this).
+- **`start` / `up`** — For each selected service: wait for `service_healthy` dependencies (skip it if a dependency failed); if running and unchanged, skip; if stopped, `container start`; if absent, `EnsureImage` then `container run --detach`. Containers whose config-hash label differs are stopped, removed, and recreated (`--force-recreate`/`--no-recreate` override this). `up` without `-d` then follows all service logs; if that ends because of an interrupt, it stops the services.
 - **`stop`** — `container stop` in reverse dependency order. Defaults to all services (ignores profiles) unless names are given.
 - **`restart`** — Stop if running, then start existing or create missing.
 - **`down`** — Stop (if running) then `container delete`, reverse dependency order. `--remove-orphans` also deletes project containers for services no longer defined. Project-wide `down` removes labeled project networks; `-v` also removes labeled volumes.
 - **`rm [-f]`** — Delete stopped containers; `--force` stops them first.
 - **`status` / `ps` / `ls`** — Print a table from `container inspect`; `-a` adds project containers (including orphans) from `container list`. Exits non-zero if any selected service is not running.
-- **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n N` tails.
+- **`logs`** — Service names accepted; `-f` follows multiple services concurrently; `-n`/`--tail N` tails. Multiple services get `name | ` line prefixes via `prefixWriter`.
 - **`exec <service> <cmd>`** — `container exec`, with `-i` and `-t` when attached to a TTY.
 - **`run <service>`** — One-off attached `container run --rm` under `<name>-run-<pid>`.
 - **`pull`** — `container image pull`, honoring platform.
@@ -93,11 +102,12 @@ Everything stays in `package main`. If complexity grows further, extract a packa
 - `go build ./... && go vet ./... && go test ./...`
 - `gofmt -l .` must be empty.
 - Pure logic (interpolation, env files, volume/image translation, ordering, arg building) is covered without the runtime. Add tests there rather than shelling out.
-- `fakeRunner` (in `test_helpers_test.go`) records calls and can script `Output` responses.
+- `fakeRunner` (in `test_helpers_test.go`) records calls (it is goroutine-safe) and can script responses. `runtimeRunner` answers the preflight check; `stubInterrupted` fakes Ctrl-C. `sleep`/`now` are stubbed for health polling.
+- Run `go test -race ./...` when touching concurrent code (`logs -f`, attached `up`).
 
 ## Unfinished / TODO
 
 - `restart` policies and `hostname`/`privileged`/`extra_hosts` are not supported by the runtime (warned and ignored).
 - External or explicitly named networks/volumes are not created or removed; only resources carrying the project label are managed.
-- Health checks are not implemented; `depends_on` long-form conditions are treated as `service_started`.
-- Long-form `ports`/`volumes` syntax is not parsed.
+- `depends_on: service_completed_successfully` is treated as `service_started`; healthcheck `timeout` is not enforced (the runtime's `exec` has no timeout).
+- Long-form `bind`/`volume`/`tmpfs` volume sub-options and port `mode` are ignored.

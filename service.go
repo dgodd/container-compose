@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -317,17 +318,25 @@ func (s *Service) StartExisting(r Runner) error {
 	return r.Run("start", s.Name)
 }
 
-// Logs prints or streams the service container's logs.
-func (s *Service) Logs(r Runner, follow bool, tail int) error {
+// LogsArgs builds the `container logs` arguments for the service.
+func (s *Service) LogsArgs(follow bool, tail int) []string {
 	args := []string{"logs"}
 	if follow {
 		args = append(args, "-f")
 	}
 	if tail > 0 {
-		args = append(args, "-n", fmt.Sprintf("%d", tail))
+		args = append(args, "-n", strconv.Itoa(tail))
 	}
-	args = append(args, s.Name)
-	return r.Run(args...)
+	return append(args, s.Name)
+}
+
+// Logs prints or streams the service container's logs to stdout/stderr, or to
+// the given writers when they are non-nil.
+func (s *Service) Logs(r Runner, follow bool, tail int, stdout, stderr io.Writer) error {
+	if stdout == nil && stderr == nil {
+		return r.Run(s.LogsArgs(follow, tail)...)
+	}
+	return r.RunIO(nil, stdout, stderr, s.LogsArgs(follow, tail)...)
 }
 
 // EnvVars resolves the service environment from env_file entries overridden by
@@ -413,11 +422,16 @@ func isTerminal(f *os.File) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// mountArgs translates compose volume specs into `--mount` arguments.
+// mountArgs translates service volumes into `--mount` (or `--tmpfs`)
+// arguments.
 func (s *Service) mountArgs() ([]string, error) {
 	var args []string
 	for _, volume := range s.Volumes {
-		mount, err := translateVolume(volume, s.ProjectDir)
+		if volume.Type == "tmpfs" {
+			args = append(args, "--tmpfs", volume.Target)
+			continue
+		}
+		mount, err := volume.mountSpec(s.ProjectDir)
 		if err != nil {
 			return nil, err
 		}
@@ -427,39 +441,37 @@ func (s *Service) mountArgs() ([]string, error) {
 }
 
 // translateVolume converts a compose short-syntax volume into the runtime's
-// `--mount` format. Named volumes are preserved; relative bind-mount sources
-// are resolved against baseDir.
+// `--mount` format.
 func translateVolume(spec, baseDir string) (string, error) {
-	parts := strings.Split(spec, ":")
-	var source, target, mode string
-	switch len(parts) {
-	case 1:
-		// Anonymous volume: container path only.
-		return "type=volume,target=" + strings.TrimSpace(parts[0]), nil
-	case 2:
-		source, target = parts[0], parts[1]
-	default:
-		source, target = parts[0], parts[1]
-		mode = strings.Join(parts[2:], ":")
+	v, err := parseVolumeSpec(spec)
+	if err != nil {
+		return "", err
 	}
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return "", fmt.Errorf("invalid volume %q: missing container target", spec)
-	}
+	return v.mountSpec(baseDir)
+}
+
+// mountSpec renders a bind or volume mount in the runtime's `--mount` format.
+// Relative bind sources are resolved against baseDir.
+func (v ServiceVolume) mountSpec(baseDir string) (string, error) {
 	readonly := ""
-	for _, opt := range strings.Split(mode, ",") {
-		if strings.TrimSpace(opt) == "ro" {
-			readonly = ",readonly"
-		}
+	if v.ReadOnly {
+		readonly = ",readonly"
 	}
-	if isBindSource(source) {
-		abs, err := resolveHostPath(source, baseDir)
+	switch v.Type {
+	case "bind":
+		abs, err := resolveHostPath(v.Source, baseDir)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("type=bind,source=%s,target=%s%s", abs, target, readonly), nil
+		return fmt.Sprintf("type=bind,source=%s,target=%s%s", abs, v.Target, readonly), nil
+	case "volume":
+		if v.Source == "" {
+			return fmt.Sprintf("type=volume,target=%s%s", v.Target, readonly), nil
+		}
+		return fmt.Sprintf("type=volume,source=%s,target=%s%s", v.Source, v.Target, readonly), nil
+	default:
+		return "", fmt.Errorf("unsupported volume type %q for %s", v.Type, v.Target)
 	}
-	return fmt.Sprintf("type=volume,source=%s,target=%s%s", strings.TrimSpace(source), target, readonly), nil
 }
 
 // isBindSource reports whether a volume source refers to a host path rather

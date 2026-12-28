@@ -127,7 +127,7 @@ func TestRunArgs(t *testing.T) {
 		},
 		Entrypoint: StringOrStringList{"/bin/sh", "-c"},
 		Command:    StringOrStringList{"echo", "hi"},
-		Volumes:    []string{"./data:/data", "dbdata:/var/lib"},
+		Volumes:    shortVolumes("./data:/data", "dbdata:/var/lib"),
 	}
 	service.Deploy.Resources.Limits.Memory = "2G"
 

@@ -52,19 +52,21 @@ Options may also use the `--flag=value` form.
 
 | Command | Description |
 |---|---|
-| `up [services...]` | Create/start services, recreating containers whose configuration changed. Supports `--force-recreate`, `--no-recreate`, and `--remove-orphans`. |
-| `start [services...]` | Same as `up`. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
+| `up [services...]` | Create/start services, recreating containers whose configuration changed, then stream their logs. **Ctrl-C stops the services.** `-d`/`--detach` returns immediately instead. Supports `--force-recreate`, `--no-recreate`, and `--remove-orphans`. |
+| `start [services...]` | Like `up -d`. Existing stopped containers are started; running ones are left alone. Named services include their dependencies. |
 | `stop [services...]` | Stop services (dependents first). With no names, stops **all** services regardless of active profiles. |
 | `restart [services...]` | Stop and start services, creating missing containers. |
 | `down [services...]` | Stop and remove service containers. `--remove-orphans` also removes containers for services no longer defined; `-v`/`--volumes` also removes project volumes. |
 | `rm [-f] [services...]` | Remove stopped containers. `--force` stops running containers first. |
 | `status`, `ps`, `ls` | Print a `NAME/SERVICE/STATUS/IMAGE` table. `-a`/`--all` also shows project containers for services no longer in the file. Exits non-zero if any selected service is not running. |
-| `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n N` tails. Following multiple services runs concurrently. |
+| `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n`/`--tail N` tails. With several services, each line is prefixed with the service name and following runs concurrently. |
 | `exec <service> <cmd> [args...]` | Run a command in a running container (allocates a TTY when attached to one). |
 | `run <service> [cmd...]` | Run a one-off attached command in a throwaway (`--rm`) container with a distinct name. |
 | `pull [services...]` | Pull service images. |
 | `login [services...]` | Log in to the registries used by service images. ECR uses the AWS CLI; other registries use `CONTAINER_REGISTRY_USERNAME`/`CONTAINER_REGISTRY_PASSWORD` or a prompt. |
 | `config` | Print the resolved configuration (after interpolation and overrides) and exit without touching the runtime. |
+
+Every command accepts `--help`. Command options support `--flag value`, `--flag=value`, `-n5`, clustered short flags (`-fa`), and `--` to end option parsing.
 
 `start`/`up`/`restart` pull images according to each service's `pull_policy` before creating a container. If a `run` fails with a registry authentication error (401/unauthorized/etc.), the tool attempts a `login` and retries once.
 
@@ -72,7 +74,11 @@ Containers are labeled with a hash of their resolved configuration. On `up`/`sta
 
 ### Exit codes
 
-`0` on success, `1` when a service operation fails (and for `status` when a service is not running), `2` for usage errors.
+`0` on success, `1` when a service operation fails (and for `status` when a service is not running), `2` for usage errors (unknown commands or options, missing arguments, unknown service names), `130` when interrupted.
+
+### Interrupting
+
+Ctrl-C (or SIGTERM) does not kill the tool mid-step: the running `container` command receives the signal, and multi-service commands stop before the next service. A second Ctrl-C exits immediately. After Ctrl-C, an attached `up` stops the services it started.
 
 ## Supported compose fields
 
@@ -80,10 +86,10 @@ Containers are labeled with a hash of their resolved configuration. On `up`/`sta
 |---|---|
 | `services.<name>.image` | Required. |
 | `services.<name>.platform` | Passed as `--platform` (e.g. `linux/amd64`). |
-| `services.<name>.ports` | Passed as `-p` (`[host-ip:]host-port:container-port[/protocol]`). |
+| `services.<name>.ports` | Short syntax is passed as `-p` (`[host-ip:]host-port:container-port[/protocol]`). Long syntax (`target`, `published`, `host_ip`, `protocol`) is converted to the short form; `mode`, `name`, and `app_protocol` are ignored. |
 | `services.<name>.environment` | Array or mapping form; passed as `--env`. Bare `- KEY` entries inherit from the host. |
 | `services.<name>.env_file` | One or more env files, resolved relative to the compose file, overriding `.env`. Inline `environment` wins. |
-| `services.<name>.volumes` | Short syntax. Bind mounts (relative or absolute) become `--mount type=bind`; bare names become named volumes (`type=volume`). `:ro` is mapped to `readonly`. |
+| `services.<name>.volumes` | Short and long syntax. Bind mounts become `--mount type=bind` (relative sources resolve against the compose file); named volumes become `type=volume`. `:ro` / `read_only: true` map to `readonly`. Long-form `type: tmpfs` becomes `--tmpfs`. Long-form `bind`/`volume`/`tmpfs` sub-options are ignored. |
 | `services.<name>.command` | String or list; appended after the image. |
 | `services.<name>.entrypoint` | String or list (exec form); the first element is passed as `--entrypoint`, the rest become leading args. |
 | `services.<name>.working_dir` | Passed as `--workdir`. |
@@ -96,7 +102,8 @@ Containers are labeled with a hash of their resolved configuration. On `up`/`sta
 | `services.<name>.init` | Passed as `--init`. |
 | `services.<name>.read_only` | Passed as `--read-only`. |
 | `services.<name>.shm_size` | Passed as `--shm-size`. |
-| `services.<name>.depends_on` | Short list or long mapping form. Used for startup ordering and dependency inclusion; health conditions are treated as `service_started`. |
+| `services.<name>.depends_on` | Short list or long mapping form. Used for startup ordering and dependency inclusion. `condition: service_healthy` waits for the dependency's healthcheck to pass; `service_completed_successfully` is treated as `service_started` (with a warning). A service is skipped if one of its dependencies failed to start. |
+| `services.<name>.healthcheck` | `test` (string, `CMD`, `CMD-SHELL`, `NONE`), `interval`, `retries`, `start_period`, `start_interval`, `disable`. Run with `container exec` when a dependent uses `service_healthy`; failures during `start_period` do not count. `timeout` is not enforced. |
 | `services.<name>.profiles` | Services are included when one of their profiles is active. |
 | `services.<name>.pull_policy` | `always`, `never`, or `missing` (default). |
 | `services.<name>.stop_grace_period` | Passed to `stop --time` (duration or seconds). |
@@ -109,7 +116,7 @@ Containers are labeled with a hash of their resolved configuration. On `up`/`sta
 
 ### Parsed but not supported
 
-These are accepted so existing files load, but they are ignored (a warning is printed): `restart`, `hostname`, `privileged`, `extra_hosts`. Other unknown fields are silently ignored.
+These are accepted so existing files load, but they are ignored (a warning is printed): `restart`, `hostname`, `privileged`, `extra_hosts`, and the `service_completed_successfully` dependency condition. Other unknown fields are silently ignored.
 
 ## Variable interpolation and `.env`
 

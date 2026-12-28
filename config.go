@@ -52,17 +52,18 @@ type Service struct {
 	ContainerName string             `yaml:"container_name"`
 	Image         string             `yaml:"image"`
 	Platform      string             `yaml:"platform"`
-	Ports         []string           `yaml:"ports"`
+	Ports         PortList           `yaml:"ports"`
 	Workdir       string             `yaml:"working_dir"`
 	Environment   Environment        `yaml:"environment"`
 	EnvFile       StringOrStringList `yaml:"env_file"`
 	Command       StringOrStringList `yaml:"command"`
 	Entrypoint    StringOrStringList `yaml:"entrypoint"`
 	DependsOn     DependsOn          `yaml:"depends_on"`
-	Volumes       []string           `yaml:"volumes"`
+	Volumes       VolumeList         `yaml:"volumes"`
 	Profiles      []string           `yaml:"profiles"`
 	Restart       string             `yaml:"restart"`
 	PullPolicy    string             `yaml:"pull_policy"`
+	Healthcheck   *Healthcheck       `yaml:"healthcheck"`
 
 	// Process options
 	User       string             `yaml:"user"`
@@ -157,7 +158,7 @@ func getConfig(path string, explicitProject string) (*Config, error) {
 			service.Networks[i] = config.NetworkName(network)
 		}
 		for i, volume := range service.Volumes {
-			service.Volumes[i] = config.resolveVolumeSpec(volume)
+			service.Volumes[i] = config.resolveVolume(volume)
 		}
 	}
 	return &config, nil
@@ -195,22 +196,16 @@ func (c *Config) VolumeName(key string) string {
 	return c.Name + "_" + key
 }
 
-// resolveVolumeSpec rewrites the source of a named volume to its resolved
-// runtime name. Bind mounts and undeclared volumes are left alone.
-func (c *Config) resolveVolumeSpec(spec string) string {
-	parts := strings.Split(spec, ":")
-	if len(parts) < 2 {
-		return spec
+// resolveVolume rewrites the source of a declared named volume to its
+// resolved runtime name. Bind mounts and undeclared volumes are left alone.
+func (c *Config) resolveVolume(v ServiceVolume) ServiceVolume {
+	if v.Type != "volume" || v.Source == "" {
+		return v
 	}
-	source := parts[0]
-	if isBindSource(source) {
-		return spec
+	if _, ok := c.Volumes[v.Source]; ok {
+		v.Source = c.VolumeName(v.Source)
 	}
-	if _, ok := c.Volumes[source]; !ok {
-		return spec
-	}
-	parts[0] = c.VolumeName(source)
-	return strings.Join(parts, ":")
+	return v
 }
 
 // loadYAMLToMap reads a YAML file, expands ${VAR} references, and decodes it
@@ -375,31 +370,6 @@ func (e *Environment) UnmarshalYAML(value *yaml.Node) error {
 	return fmt.Errorf("environment must be an array of KEY=VALUE strings or a mapping")
 }
 
-// DependsOn accepts both the short list form and the long mapping form of
-// `depends_on`. Only the dependency names are retained: startup ordering is
-// supported, but health conditions are not (all dependencies are treated as
-// service_started).
-type DependsOn []string
-
-func (d *DependsOn) UnmarshalYAML(value *yaml.Node) error {
-	var list []string
-	if err := value.Decode(&list); err == nil {
-		*d = list
-		return nil
-	}
-	var m map[string]interface{}
-	if err := value.Decode(&m); err == nil {
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		*d = keys
-		return nil
-	}
-	return fmt.Errorf("depends_on must be a list of service names or a mapping")
-}
-
 // sortedServices returns services in dependency order (dependencies first).
 func sortedServices(config *Config) []*Service {
 	// Iterate in sorted key order so the result is deterministic.
@@ -416,7 +386,7 @@ func sortedServices(config *Config) []*Service {
 		if _, ok := inDegree[key]; !ok {
 			inDegree[key] = 0
 		}
-		for _, dep := range config.Services[key].DependsOn {
+		for _, dep := range config.Services[key].DependsOn.Names() {
 			// Ignore references to services not present (e.g. disabled profiles).
 			if _, ok := config.Services[dep]; !ok {
 				continue
@@ -784,6 +754,11 @@ func (c *Config) Warnings() []string {
 		}
 		if len(svc.ExtraHosts) > 0 {
 			warnings = append(warnings, fmt.Sprintf("service %s: extra_hosts is not supported by the container runtime and will be ignored", key))
+		}
+		for _, dep := range svc.DependsOn {
+			if dep.Condition == conditionCompleted {
+				warnings = append(warnings, fmt.Sprintf("service %s: depends_on %s condition %q is treated as service_started", key, dep.Service, dep.Condition))
+			}
 		}
 	}
 	return warnings
