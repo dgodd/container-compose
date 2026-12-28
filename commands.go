@@ -586,9 +586,6 @@ func cmdPull(env *cmdEnv, p *parsedArgs) int {
 }
 
 func cmdExec(env *cmdEnv, p *parsedArgs) int {
-	if len(p.Args) < 2 {
-		return usageError(env.def, fmt.Errorf("requires a service and a command"))
-	}
 	service, ok := env.config.Services[p.Args[0]]
 	if !ok {
 		return usageError(env.def, fmt.Errorf("unknown service: %s", p.Args[0]))
@@ -765,12 +762,18 @@ func (p *prefixWriter) writeLine(line []byte) error {
 
 func cmdRun(env *cmdEnv, p *parsedArgs) int {
 	config, r := env.config, env.r
-	if len(p.Args) < 1 {
-		return usageError(env.def, fmt.Errorf("requires a service"))
-	}
 	service, ok := config.Services[p.Args[0]]
 	if !ok {
 		return usageError(env.def, fmt.Errorf("unknown service: %s", p.Args[0]))
+	}
+	// Extra mounts from -v/--volume are added to the service's own.
+	volumes := append(VolumeList(nil), service.Volumes...)
+	for _, spec := range p.Strings("volume") {
+		v, err := parseVolumeSpec(spec)
+		if err != nil {
+			return usageError(env.def, err)
+		}
+		volumes = append(volumes, config.resolveVolume(v))
 	}
 	var result outcome
 	if err := config.EnsureNetworks(r); err != nil {
@@ -793,6 +796,7 @@ func cmdRun(env *cmdEnv, p *parsedArgs) int {
 	// clobber the service's long-lived container.
 	oneOff := *service
 	oneOff.Name = fmt.Sprintf("%s-run-%d", service.Name, os.Getpid())
+	oneOff.Volumes = volumes
 	log.Printf("Running service %s\n", service.Name)
 	if err := oneOff.Start(r, RunOptions{Detach: false, OneOff: true, Extra: p.Args[1:]}); err != nil {
 		result.fail(serviceError(service, err))

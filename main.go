@@ -46,6 +46,9 @@ func run(args []string, r Runner) int {
 	if err != nil {
 		return usageError(def, err)
 	}
+	if len(parsed.Args) < def.MinArgs {
+		return usageError(def, errors.New(def.MinArgsError))
+	}
 
 	config, err := getConfig(opts.File, opts.ProjectName)
 	if err != nil {

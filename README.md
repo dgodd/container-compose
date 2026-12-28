@@ -61,7 +61,7 @@ Options may also use the `--flag=value` form.
 | `status`, `ps`, `ls` | Print a `NAME/SERVICE/STATUS/IMAGE` table. `-a`/`--all` also shows project containers for services no longer in the file. Exits non-zero if any selected service is not running. |
 | `logs [services...]` | Print logs. `-f`/`--follow` streams; `-n`/`--tail N` tails. With several services, each line is prefixed with the service name and following runs concurrently. |
 | `exec <service> <cmd> [args...]` | Run a command in a running container (allocates a TTY when attached to one). |
-| `run <service> [cmd...]` | Run a one-off attached command in a throwaway (`--rm`) container with a distinct name. |
+| `run [--rm] [-v SRC:DST[:ro]]... <service> [cmd...]` | Run a one-off attached command in a throwaway container with a distinct name. `-v`/`--volume` adds bind mounts; `--rm` is accepted for Docker Compose compatibility (one-off containers are always removed). |
 | `pull [services...]` | Pull service images. |
 | `login [services...]` | Log in to the registries used by service images. ECR uses the AWS CLI; other registries use `CONTAINER_REGISTRY_USERNAME`/`CONTAINER_REGISTRY_PASSWORD` or a prompt. |
 | `config` | Print the resolved configuration (after interpolation and overrides) and exit without touching the runtime. |
@@ -90,8 +90,8 @@ Ctrl-C (or SIGTERM) does not kill the tool mid-step: the running `container` com
 | `services.<name>.environment` | Array or mapping form; passed as `--env`. Bare `- KEY` entries inherit from the host. |
 | `services.<name>.env_file` | One or more env files, resolved relative to the compose file, overriding `.env`. Inline `environment` wins. |
 | `services.<name>.volumes` | Short and long syntax. Bind mounts become `--mount type=bind` (relative sources resolve against the compose file); named volumes become `type=volume`. `:ro` / `read_only: true` map to `readonly`. Long-form `type: tmpfs` becomes `--tmpfs`. Missing bind sources are created as directories before the container is created, unless `bind.create_host_path: false` is set (then a missing source is an error). Other sub-options (`bind.propagation`, `bind.selinux`, `volume.nocopy`, `volume.subpath`, `tmpfs.size`, `tmpfs.mode`, `consistency`) cannot be expressed by the runtime and are ignored with a warning. |
-| `services.<name>.command` | String or list; appended after the image. |
-| `services.<name>.entrypoint` | String or list (exec form); the first element is passed as `--entrypoint`, the rest become leading args. |
+| `services.<name>.command` | String (split with shell quoting rules) or list; appended after the image. |
+| `services.<name>.entrypoint` | String (split with shell quoting rules) or list (exec form); the first element is passed as `--entrypoint`, the rest become leading args. |
 | `services.<name>.working_dir` | Passed as `--workdir`. |
 | `services.<name>.user` | Passed as `--user`. |
 | `services.<name>.labels` | List or mapping; passed as `--label`. |

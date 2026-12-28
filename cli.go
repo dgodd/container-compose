@@ -107,6 +107,10 @@ type commandDef struct {
 	// StopAtPositional ends option parsing at the first positional argument,
 	// so a trailing command (for exec/run) is passed through untouched.
 	StopAtPositional bool
+	// MinArgs is the number of positional arguments required, with
+	// MinArgsError describing them; both are checked before config loads.
+	MinArgs      int
+	MinArgsError string
 	// NoRuntime marks commands that never touch the container runtime.
 	NoRuntime bool
 	Run       func(env *cmdEnv, p *parsedArgs) int
@@ -122,6 +126,9 @@ type parsedArgs struct {
 }
 
 func (p *parsedArgs) Bool(name string) bool { return len(p.values[name]) > 0 }
+
+// Strings returns every value given for a repeatable flag, in order.
+func (p *parsedArgs) Strings(name string) []string { return p.values[name] }
 
 // String returns the last value given for a flag.
 func (p *parsedArgs) String(name string) (string, bool) {
@@ -403,13 +410,22 @@ func init() {
 			Args:             "SERVICE COMMAND [ARG...]",
 			Summary:          "Run a command in a running service container",
 			StopAtPositional: true,
+			MinArgs:          2,
+			MinArgsError:     "requires a service and a command",
 			Run:              cmdExec,
 		},
 		{
-			Name:             "run",
-			Args:             "SERVICE [COMMAND [ARG...]]",
-			Summary:          "Run a one-off command in a new, attached container",
+			Name:    "run",
+			Args:    "SERVICE [COMMAND [ARG...]]",
+			Summary: "Run a one-off command in a new, attached container",
+			Details: "Options must come before the service name.",
+			Flags: []flagDef{
+				{Long: "volume", Short: "v", Value: "SRC:DST[:ro]", Help: "Add a mount (repeatable)"},
+				{Long: "rm", Help: "Accepted for Docker Compose compatibility; one-off containers are always removed"},
+			},
 			StopAtPositional: true,
+			MinArgs:          1,
+			MinArgsError:     "requires a service",
 			Run:              cmdRun,
 		},
 		{
